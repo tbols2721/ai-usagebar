@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Cursor outage alerts now recognize the renamed `Grok Build: Terminal UI`
+  and `Grok Build: cursor.com` components on the provider's status page.
+
 ## [1.55.2] — 2026-11-27
 
 ### Fixed

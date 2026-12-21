@@ -137,7 +137,7 @@ contacted and no entry carries an `incident`.
 | Claude | `GET status.claude.com/api/v2/summary.json` | `Claude Code`, `Claude API` |
 | Anthropic API | same request | `Claude API`, `Claude Console` |
 | Codex | `GET status.openai.com/api/v2/summary.json` | `Codex in ChatGPT Desktop`, `Login` |
-| Cursor | `GET status.x.ai/api/compat/summary.json` (where `status.cursor.com` redirects) | `IDE`, `Grok Build and Cursor: CLI`, `Grok Build and Cursor: cursor.com`, `Third-party Model Providers` |
+| Cursor | `GET status.x.ai/api/compat/summary.json` (where `status.cursor.com` redirects) | `IDE`, `Grok Build: Terminal UI`, `Grok Build: cursor.com`, `Third-party Model Providers` |
 | GitHub Copilot | `GET www.githubstatus.com/api/v2/summary.json` | `Copilot`, `Copilot AI Model Providers` |
 
 Components are matched by name, one by one, never by fragment: each of these

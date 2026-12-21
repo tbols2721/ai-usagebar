@@ -116,8 +116,8 @@ fn vendor_components(vendor: VendorId) -> Option<&'static [&'static str]> {
         VendorId::Openai => Some(&["codex in chatgpt desktop", "login"]),
         VendorId::Cursor => Some(&[
             "ide",
-            "grok build and cursor: cli",
-            "grok build and cursor: cursor.com",
+            "grok build: terminal ui",
+            "grok build: cursor.com",
             "third-party model providers",
         ]),
         VendorId::Copilot => Some(&["copilot", "copilot ai model providers"]),
@@ -602,6 +602,26 @@ mod tests {
         assert_eq!(banner.severity, "partial_outage");
         assert_eq!(banner.title, "Claude Code: Partial Outage");
         assert_eq!(banner.url, "https://status.claude.com/");
+    }
+
+    #[test]
+    fn cursor_detects_outages_for_each_renamed_grok_build_component() {
+        for name in ["Grok Build: Terminal UI", "Grok Build: cursor.com"] {
+            let page = serde_json::json!({
+                "components": [
+                    {"name": name, "status": "partial_outage"},
+                    {"name": "Grok Build: Other", "status": "major_outage"}
+                ]
+            });
+            let banner = parse_summary_json(
+                VendorId::Cursor,
+                &page.to_string(),
+                ENDPOINT_CURSOR.page_url,
+            )
+            .expect("Cursor should report the affected component");
+            assert_eq!(banner.severity, "partial_outage");
+            assert_eq!(banner.title, format!("{name}: Partial Outage"));
+        }
     }
 
     #[test]
