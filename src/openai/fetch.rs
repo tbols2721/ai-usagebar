@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use tokio::time::{Instant, timeout_at};
 
 use crate::cache::{Cache, LockGuard, acquire_lock_async};
 use crate::error::{AppError, Result};
@@ -75,11 +76,10 @@ pub async fn fetch_snapshot_routed(
     let mut auth = creds::read_from(creds_path)?;
     let plan_hint = auth.tokens.plan_type_from_id_token();
 
-    // Corrupt fresh cache falls through to a live fetch rather than returning
-    // an all-zero snapshot.
-    if let Some(bytes) = cache.fresh_payload(cache_ttl)?
-        && let Ok(outcome) = reuse(bytes, cache, false, plan_hint.as_deref())
-    {
+    // A corrupt reading can be fetched again once the cooldown has expired.
+    if let Some(outcome) = crate::outcome::fresh_cached(cache, cache_ttl, |bytes| {
+        parse_payload(bytes, plan_hint.as_deref(), cache)
+    })? {
         return Ok(outcome);
     }
 
@@ -137,28 +137,34 @@ pub async fn fetch_snapshot_routed(
                 }
             }
             Ok(Err(AppError::Http { status, .. }))
-                if (400..500).contains(&status) && status != 429 =>
+                if crate::error::is_refresh_rejection(status) =>
             {
                 // A present refresh token the token endpoint no longer accepts
                 // used to abort here and serve the cached usage, though the
                 // access token can still have minutes left. An empty refresh
                 // token already continues with it; this 4xx is the same
-                // situation, as in `anthropic::fetch`. 429 and 5xx still abort,
-                // so a rate limit or an outage does not add a usage request.
-                // Clear the token-endpoint error the way the empty-refresh
-                // path does: only the usage request decides what is shown.
+                // situation, as in `anthropic::fetch`. 408, 429 and 5xx still
+                // abort, so a timeout, rate limit or outage does not add a
+                // usage request. Clear the token-endpoint error the way the
+                // empty-refresh path does: only the usage request decides what
+                // is shown.
                 cache.clear_last_error();
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
-                return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                let last_error = Some(cache.write_last_error(status, &body));
+                return fallback(
+                    cache,
+                    plan_hint.as_deref(),
+                    last_error,
+                    AppError::Http { status, body },
+                );
             }
             Ok(Err(e)) if e.is_transient() => {
                 return handle_auth_failure(cache, plan_hint.as_deref(), true);
             }
             Ok(Err(e)) => {
-                cache.write_last_error(0, &e.to_string());
-                return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                let last_error = Some(cache.write_last_error(0, &e.to_string()));
+                return fallback(cache, plan_hint.as_deref(), last_error, e);
             }
             Err(_) => return handle_auth_failure(cache, plan_hint.as_deref(), true),
         }
@@ -177,23 +183,28 @@ pub async fn fetch_snapshot_routed(
         );
     }
 
-    match tokio::time::timeout(
-        HTTP_TIMEOUT,
+    match usage_with_reset_credits(
+        Instant::now() + HTTP_TIMEOUT,
         fetch_usage(client, &endpoints.usage, &auth.tokens),
+        fetch_reset_credits(client, &endpoints.usage, &auth.tokens),
     )
     .await
     {
-        Ok(Ok(response)) => {
+        Ok(response) => {
             // Cache what we parse, not what arrived. The raw body carries the
             // account's `user_id`, `account_id` and `email`, none of which any
             // renderer reads — writing the parsed response is an allowlist by
             // construction, so a field OpenAI adds later cannot quietly start
             // living on disk. Same rule Command Code follows.
             cache.write_payload(&serde_json::to_vec(&response)?)?;
-            let snap = response.into_snapshot(plan_hint.as_deref())?;
+            // Use the same anchor as cache hits so this live view will not
+            // report a different deadline from the very next cached view.
+            // If a cache clear removed it, the wire reading still has a time.
+            let observed_at = cache_observed_at(cache).unwrap_or_else(Utc::now);
+            let snap = response.into_snapshot_at(plan_hint.as_deref(), Some(observed_at))?;
             Ok(crate::outcome::Outcome::fresh(snap))
         }
-        Ok(Err(AppError::Http { status, body })) => {
+        Err(AppError::Http { status, body }) => {
             cache.mark_stale();
             let last_error = Some(cache.write_last_error(status, &body));
             fallback(
@@ -203,17 +214,12 @@ pub async fn fetch_snapshot_routed(
                 AppError::Http { status, body },
             )
         }
-        Ok(Err(e)) if e.is_transient() => fallback_silent(cache, plan_hint.as_deref(), e),
-        Ok(Err(e)) => {
+        Err(e) if e.is_transient() => fallback_silent(cache, plan_hint.as_deref(), e),
+        Err(e) => {
             cache.mark_stale();
             let last_error = Some(cache.write_last_error(0, &e.to_string()));
             fallback(cache, plan_hint.as_deref(), last_error, e)
         }
-        Err(_) => fallback_silent(
-            cache,
-            plan_hint.as_deref(),
-            AppError::Transport("openai: usage request timed out".into()),
-        ),
     }
 }
 
@@ -249,16 +255,6 @@ async fn lock_credentials(creds_path: &Path) -> Result<Option<LockGuard>> {
     })
 }
 
-fn reuse(
-    bytes: Vec<u8>,
-    cache: &Cache,
-    stale: bool,
-    plan_hint: Option<&str>,
-) -> Result<FetchOutcome> {
-    let snap = parse_payload(&bytes, plan_hint)?;
-    Ok(crate::outcome::Outcome::cached(snap, cache, stale))
-}
-
 fn fallback(
     cache: &Cache,
     plan_hint: Option<&str>,
@@ -266,7 +262,7 @@ fn fallback(
     original: AppError,
 ) -> Result<FetchOutcome> {
     crate::outcome::fallback(cache, last_error, original, |bytes| {
-        parse_payload(bytes, plan_hint)
+        parse_payload(bytes, plan_hint, cache)
     })
 }
 
@@ -276,13 +272,13 @@ fn fallback_silent(
     original: AppError,
 ) -> Result<FetchOutcome> {
     crate::outcome::fallback(cache, None, original, |bytes| {
-        parse_payload(bytes, plan_hint)
+        parse_payload(bytes, plan_hint, cache)
     })
 }
 
-/// The one place a *synthesized* error beats the original: the refresh failed,
-/// and "run `codex login` to re-auth" tells the user what to do about it,
-/// which the underlying OAuth error does not.
+/// Used when a refresh could not complete transiently or persisting a rotated
+/// refresh token failed: "run `codex login` to re-auth" tells the user when
+/// the stored rotation was lost instead of surfacing the low-level write error.
 fn handle_auth_failure(
     cache: &Cache,
     plan_hint: Option<&str>,
@@ -294,12 +290,23 @@ fn handle_auth_failure(
         AppError::Credentials("openai: token refresh failed; run `codex login` to re-auth".into())
     };
     crate::outcome::fallback(cache, None, original, |bytes| {
-        parse_payload(bytes, plan_hint)
+        parse_payload(bytes, plan_hint, cache)
     })
 }
 
-fn parse_payload(bytes: &[u8], plan_hint: Option<&str>) -> Result<OpenAiSnapshot> {
-    parse_response(bytes)?.into_snapshot(plan_hint)
+fn parse_payload(bytes: &[u8], plan_hint: Option<&str>, cache: &Cache) -> Result<OpenAiSnapshot> {
+    parse_response(bytes)?.into_snapshot_at(plan_hint, cache_observed_at(cache))
+}
+
+fn cache_observed_at(cache: &Cache) -> Option<DateTime<Utc>> {
+    let elapsed = cache
+        .payload_modified_at()?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .ok()?;
+    DateTime::from_timestamp(
+        i64::try_from(elapsed.as_secs()).ok()?,
+        elapsed.subsec_nanos(),
+    )
 }
 
 /// The wire response, before it becomes a snapshot. Split out so the live path
@@ -319,18 +326,10 @@ fn authorized(client: &reqwest::Client, url: String, t: &Tokens) -> reqwest::Req
     req
 }
 
-/// Cache the usage payload, grafting on the reset-credit expiries from the
-/// second endpoint when they exist. The graft is a field insert into the
-/// original JSON: re-serializing our typed `UsageResponse` would drop every
-/// unknown key the API still sends (`user_id`, tomorrow's new window, …),
-/// and a cache holding only the usage bytes would keep the count while the
-/// deadline beside it vanished for the rest of the TTL. The inserted
-/// `credits` array is our typed projection — status + expiry, never the
-/// redemption `id`.
 async fn fetch_usage(client: &reqwest::Client, url: &str, t: &Tokens) -> Result<UsageResponse> {
     let resp = authorized(client, url.to_string(), t).send().await?;
     let status = resp.status();
-    let bytes = crate::vendor::read_body_capped(resp, crate::vendor::MAX_BODY_BYTES).await?;
+    let bytes = crate::vendor::read_body_preserving_status(resp).await?;
 
     if !status.is_success() {
         let body: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
@@ -339,36 +338,30 @@ async fn fetch_usage(client: &reqwest::Client, url: &str, t: &Tokens) -> Result<
             body,
         });
     }
-    let mut parsed: UsageResponse = serde_json::from_slice(&bytes)
+    let parsed: UsageResponse = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Schema(format!("openai usage response: {e}")))?;
-    parsed.rate_limit_reset_credits = enrich_reset_credits(client, url, t, &parsed).await;
     // Reject drift here, while the caller can still fall back to a good cache.
     parsed.clone().into_snapshot(None)?;
     Ok(parsed)
 }
 
-/// The usage endpoint reports how many banked resets exist but not when they
-/// expire; a second call carries the per-credit detail. That call is strictly
-/// additive: its failure leaves the count exactly as the usage endpoint
-/// reported it, because a count with no deadline is still true, and it is not
-/// worth failing a whole refresh over the deadline alone. The count itself
-/// always stays the usage endpoint's — the two responses can disagree across a
-/// redemption, and the one that also carries the quota figures is the one the
-/// rest of the snapshot is consistent with.
-async fn enrich_reset_credits(
-    client: &reqwest::Client,
-    usage_url: &str,
-    t: &Tokens,
-    parsed: &UsageResponse,
-) -> Option<super::types::ResetCreditsBlock> {
-    let mut block = parsed.rate_limit_reset_credits.clone()?;
-    if block.available_count == 0 {
-        return Some(block);
-    }
-    if let Ok(details) = fetch_reset_credits(client, usage_url, t).await {
+/// Both requests share one deadline. Missing expiry details must never
+/// discard a usable quota or override the count from the usage endpoint.
+async fn usage_with_reset_credits(
+    deadline: Instant,
+    usage: impl Future<Output = Result<UsageResponse>>,
+    credits: impl Future<Output = Result<super::types::ResetCreditsBlock>>,
+) -> Result<UsageResponse> {
+    let mut parsed = timeout_at(deadline, usage)
+        .await
+        .map_err(|_| AppError::Transport("openai: usage request timed out".into()))??;
+    if let Some(block) = &mut parsed.rate_limit_reset_credits
+        && block.available_count > 0
+        && let Ok(Ok(details)) = timeout_at(deadline, credits).await
+    {
         block.credits = details.credits;
     }
-    Some(block)
+    Ok(parsed)
 }
 
 async fn fetch_reset_credits(
@@ -381,7 +374,6 @@ async fn fetch_reset_credits(
         .send()
         .await?;
     let status = resp.status();
-    let bytes = crate::vendor::read_body_capped(resp, crate::vendor::MAX_BODY_BYTES).await?;
     if !status.is_success() {
         // The body is discarded rather than reported: this call is optional,
         // its failure never reaches the user, and it would only carry an
@@ -391,6 +383,7 @@ async fn fetch_reset_credits(
             body: String::new(),
         });
     }
+    let bytes = crate::vendor::read_body_capped(resp, crate::vendor::MAX_BODY_BYTES).await?;
     serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Schema("openai reset credits response is invalid".into()))
 }
@@ -433,6 +426,228 @@ mod tests {
         let c = Cache::at(td.path().join("openai"));
         c.ensure_dir().unwrap();
         (td, c)
+    }
+
+    const RELATIVE_RESETS: &str = r#"{
+        "plan_type":"plus",
+        "rate_limit":{
+            "primary_window":{"used_percent":75,"limit_window_seconds":18000,"reset_after_seconds":1800},
+            "secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_after_seconds":86400}
+        },
+        "code_review_rate_limit":{
+            "primary_window":{"used_percent":20,"limit_window_seconds":604800,"reset_after_seconds":7200}
+        },
+        "additional_rate_limits":[{
+            "limit_name":"test-pool",
+            "rate_limit":{
+                "primary_window":{"used_percent":60,"limit_window_seconds":18000,"reset_after_seconds":1200},
+                "secondary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_after_seconds":3600}
+            }
+        }]
+    }"#;
+
+    const RESET_OFFSETS: [i64; 5] = [1800, 86400, 7200, 1200, 3600];
+
+    fn write_old_reading(cache: &Cache, bytes: &[u8]) -> std::time::SystemTime {
+        cache.write_payload(bytes).unwrap();
+        // Set the age without sleeping or touching a real cache. Read back
+        // the timestamp at the filesystem's precision rather than assume it.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(cache.payload_path())
+            .unwrap();
+        let observed = std::time::SystemTime::now() - Duration::from_secs(600);
+        file.set_times(std::fs::FileTimes::new().set_modified(observed))
+            .unwrap();
+        file.metadata().unwrap().modified().unwrap()
+    }
+
+    fn reset_times(snapshot: &OpenAiSnapshot) -> [Option<DateTime<Utc>>; 5] {
+        [
+            snapshot.session.as_ref().unwrap().resets_at,
+            snapshot.weekly.as_ref().unwrap().resets_at,
+            snapshot.code_review.as_ref().unwrap().resets_at,
+            snapshot.additional_limits[0]
+                .session
+                .as_ref()
+                .unwrap()
+                .resets_at,
+            snapshot.additional_limits[0]
+                .weekly
+                .as_ref()
+                .unwrap()
+                .resets_at,
+        ]
+    }
+
+    async fn check_cached_reset_anchor(ttl: Duration, backoff: bool, absolute: bool) {
+        let mut server = mockito::Server::new_async().await;
+        let request = server
+            .mock("GET", "/usage")
+            .with_status(503)
+            .with_body("temporarily unavailable")
+            .expect(usize::from(ttl.is_zero() && !backoff))
+            .create_async()
+            .await;
+        let (_dir, cache) = cache_fixture();
+        let mut payload: serde_json::Value = serde_json::from_str(RELATIVE_RESETS).unwrap();
+        let paths = [
+            "/rate_limit/primary_window",
+            "/rate_limit/secondary_window",
+            "/code_review_rate_limit/primary_window",
+            "/additional_rate_limits/0/rate_limit/primary_window",
+            "/additional_rate_limits/0/rate_limit/secondary_window",
+        ];
+        if absolute {
+            for (path, offset) in paths.iter().zip(RESET_OFFSETS) {
+                payload.pointer_mut(path).unwrap()["reset_at"] =
+                    serde_json::json!(2_000_000_000_i64 + offset);
+            }
+        }
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let modified = write_old_reading(&cache, &bytes);
+        let anchor = if absolute {
+            chrono::DateTime::from_timestamp(2_000_000_000, 0).unwrap()
+        } else {
+            chrono::DateTime::<Utc>::from(modified)
+        };
+        if backoff {
+            cache.write_last_error(429, "rate limited");
+        }
+        let retry_before = std::fs::read(cache.retry_after_path()).ok();
+        let creds = future_creds();
+        let outcome = fetch_snapshot(
+            &reqwest::Client::new(),
+            creds.path(),
+            &cache,
+            &Endpoints {
+                usage: format!("{}/usage", server.url()),
+                token: format!("{}/token", server.url()),
+            },
+            ttl,
+        )
+        .await
+        .unwrap();
+        request.assert_async().await;
+        for (actual, seconds) in reset_times(&outcome.snapshot)
+            .into_iter()
+            .zip(RESET_OFFSETS)
+        {
+            let expected = anchor + chrono::Duration::seconds(seconds);
+            assert_eq!(actual, Some(expected), "cached reset moved with the poll");
+        }
+        assert_eq!(outcome.stale, backoff || ttl.is_zero());
+        assert_eq!(
+            outcome.last_error.as_ref().map(|(status, _)| *status),
+            if backoff {
+                Some(429)
+            } else if ttl.is_zero() {
+                Some(503)
+            } else {
+                None
+            }
+        );
+        assert_eq!(std::fs::read(cache.payload_path()).unwrap(), bytes);
+        assert_eq!(std::fs::read(cache.retry_after_path()).ok(), retry_before);
+        assert_eq!(
+            std::fs::metadata(cache.payload_path())
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_relative_resets_use_the_reading_time_during_ttl_reuse() {
+        check_cached_reset_anchor(Duration::from_secs(3600), false, false).await;
+    }
+
+    #[tokio::test]
+    async fn cached_relative_resets_use_the_reading_time_during_backoff() {
+        check_cached_reset_anchor(Duration::from_secs(60), true, false).await;
+    }
+
+    #[tokio::test]
+    async fn cached_relative_resets_use_the_reading_time_after_http_failure() {
+        check_cached_reset_anchor(Duration::ZERO, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn cached_absolute_resets_take_priority_over_relative_counters() {
+        check_cached_reset_anchor(Duration::from_secs(3600), false, true).await;
+    }
+
+    #[tokio::test]
+    async fn relative_resets_do_not_move_between_live_and_cached_readings() {
+        let mut server = mockito::Server::new_async().await;
+        let usage = server
+            .mock("GET", "/usage")
+            .with_body(RELATIVE_RESETS)
+            .expect(1)
+            .create_async()
+            .await;
+        let (_dir, cache) = cache_fixture();
+        let creds = future_creds();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: format!("{}/usage", server.url()),
+            token: format!("{}/token", server.url()),
+        };
+        let live = fetch_snapshot(&client, creds.path(), &cache, &endpoints, Duration::ZERO)
+            .await
+            .unwrap();
+        let cached = fetch_snapshot(
+            &client,
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(live.off_the_wire());
+        assert!(!cached.stale);
+        let live_resets = reset_times(&live.snapshot);
+        assert!(live_resets.iter().all(Option::is_some));
+        assert_eq!(live_resets, reset_times(&cached.snapshot));
+        usage.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_keeps_cached_relative_resets_and_diagnostics() {
+        let mut server = mockito::Server::new_async().await;
+        let token = server
+            .mock("POST", "/token")
+            .with_status(503)
+            .with_body("temporarily unavailable")
+            .expect(1)
+            .create_async()
+            .await;
+        let usage = server.mock("GET", "/usage").expect(0).create_async().await;
+        let (_dir, cache) = cache_fixture();
+        let observed_at = write_old_reading(&cache, RELATIVE_RESETS.as_bytes());
+        let anchor = DateTime::<Utc>::from(observed_at);
+        let creds = stale_creds_with_refresh();
+        let out = fetch_snapshot(
+            &reqwest::Client::new(),
+            creds.path(),
+            &cache,
+            &Endpoints {
+                usage: format!("{}/usage", server.url()),
+                token: format!("{}/token", server.url()),
+            },
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let expected =
+            RESET_OFFSETS.map(|seconds| Some(anchor + chrono::Duration::seconds(seconds)));
+        assert_eq!(reset_times(&out.snapshot), expected);
+        assert!(out.stale);
+        assert_eq!(out.last_error.unwrap().0, 503);
+        token.assert_async().await;
+        usage.assert_async().await;
     }
 
     #[tokio::test]
@@ -540,6 +755,75 @@ mod tests {
         assert!(!out.stale);
     }
 
+    #[tokio::test]
+    async fn an_oversized_usage_429_still_blocks_the_next_poll() {
+        let mut server = mockito::Server::new_async().await;
+        let usage = server
+            .mock("GET", "/backend-api/wham/usage")
+            .with_status(429)
+            .with_body(vec![b'x'; crate::vendor::MAX_BODY_BYTES + 1])
+            .expect(1)
+            .create_async()
+            .await;
+        let (_td, cache) = cache_fixture();
+        let creds = future_creds();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: format!("{}/backend-api/wham/usage", server.url()),
+            token: format!("{}/oauth/token", server.url()),
+        };
+        for _ in 0..2 {
+            fetch_snapshot(&client, creds.path(), &cache, &endpoints, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(429));
+            assert!(cache.backoff_remaining().is_some());
+        }
+        usage.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_reading_does_not_bypass_an_active_backoff() {
+        let mut server = mockito::Server::new_async().await;
+        let usage = server
+            .mock("GET", "/backend-api/wham/usage")
+            .with_status(200)
+            .with_body(r#"{"plan_type":"pro"}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let token = server
+            .mock("POST", "/oauth/token")
+            .expect(0)
+            .create_async()
+            .await;
+        let (_td, cache) = cache_fixture();
+        cache.write_payload(b"{ truncated").unwrap();
+        let diagnostic = cache.write_last_error(429, "rate limited");
+        let deadline = std::fs::read(cache.retry_after_path()).unwrap();
+        let creds = future_creds();
+        let error = fetch_snapshot(
+            &reqwest::Client::new(),
+            creds.path(),
+            &cache,
+            &Endpoints {
+                usage: format!("{}/backend-api/wham/usage", server.url()),
+                token: format!("{}/oauth/token", server.url()),
+            },
+            Duration::from_secs(3600),
+        )
+        .await
+        .expect_err("a corrupt cached reading cannot bypass the cooldown");
+        assert!(
+            matches!(error, AppError::Http { status: 429, .. }),
+            "{error}"
+        );
+        usage.assert_async().await;
+        token.assert_async().await;
+        assert_eq!(std::fs::read(cache.retry_after_path()).unwrap(), deadline);
+        assert_eq!(cache.read_last_error(), Some(diagnostic));
+    }
+
     /// The expiry lives behind a second endpoint. It has to reach the cache
     /// with the usage figures, or the deadline disappears for the rest of the
     /// TTL while the count beside it stays on screen.
@@ -600,7 +884,7 @@ mod tests {
             !cached.contains("future_field"),
             "the cache must not carry fields nothing parses: {cached}"
         );
-        let reused = parse_payload(cached.as_bytes(), None).unwrap();
+        let reused = parse_payload(cached.as_bytes(), None, &cache).unwrap();
         assert_eq!(reused.reset_credits, out.snapshot.reset_credits);
     }
 
@@ -705,6 +989,31 @@ mod tests {
                 .credits
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_usage_request_must_finish_by_the_shared_deadline() {
+        use std::future::{pending, ready};
+
+        // At the deadline Tokio polls an immediately ready future once.
+        // Only the optional detail request is still pending.
+        let usage = parse_response(
+            br#"{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}},
+                "rate_limit_reset_credits":{"available_count":1}}"#,
+        );
+        let response = usage_with_reset_credits(Instant::now(), ready(usage), pending())
+            .await
+            .unwrap();
+        let snapshot = response.into_snapshot(None).unwrap();
+        assert_eq!(snapshot.session.unwrap().utilization_pct, 10);
+        let resets = snapshot.reset_credits.unwrap();
+        assert_eq!(resets.available, 1);
+        assert!(resets.credits.is_empty());
+
+        let error = usage_with_reset_credits(Instant::now(), pending(), pending())
+            .await
+            .unwrap_err();
+        assert!(error.is_transient());
     }
 
     /// With nothing banked there is nothing to detail. Asking anyway would
@@ -1206,5 +1515,89 @@ mod tests {
         assert!(cache.read_last_error().is_none());
         assert!(cache.backoff_remaining().is_none());
         refresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_non_rejection_http_without_cache_preserves_status_and_backoff() {
+        for (status, expect_backoff) in [(408u16, false), (429, true), (503, false)] {
+            let mut server = mockito::Server::new_async().await;
+            let refresh = server
+                .mock("POST", "/oauth/token")
+                .with_status(status.into())
+                .with_body(r#"{"error":"temporarily_unavailable"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let usage = server
+                .mock("GET", "/backend-api/wham/usage")
+                .expect(0)
+                .create_async()
+                .await;
+
+            let (_td, cache) = cache_fixture();
+            let creds = stale_creds_with_refresh();
+            let client = reqwest::Client::new();
+            let endpoints = Endpoints {
+                usage: format!("{}/backend-api/wham/usage", server.url()),
+                token: format!("{}/oauth/token", server.url()),
+            };
+            let err = fetch_snapshot(
+                &client,
+                creds.path(),
+                &cache,
+                &endpoints,
+                Duration::from_secs(0),
+            )
+            .await
+            .unwrap_err();
+
+            match &err {
+                AppError::Http { status: got, .. } => assert_eq!(*got, status),
+                other => panic!("expected Http error for {status}, got {other:?}"),
+            }
+            assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(status));
+            assert_eq!(cache.backoff_remaining().is_some(), expect_backoff);
+            refresh.assert_async().await;
+            usage.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_schema_error_without_cache_is_not_a_credentials_error() {
+        let mut server = mockito::Server::new_async().await;
+        let refresh = server
+            .mock("POST", "/oauth/token")
+            .with_status(200)
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let usage = server
+            .mock("GET", "/backend-api/wham/usage")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let (_td, cache) = cache_fixture();
+        let creds = stale_creds_with_refresh();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: format!("{}/backend-api/wham/usage", server.url()),
+            token: format!("{}/oauth/token", server.url()),
+        };
+        let err = fetch_snapshot(
+            &client,
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::from_secs(0),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::Schema(_)), "{err:?}");
+        assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(0));
+        refresh.assert_async().await;
+        usage.assert_async().await;
     }
 }

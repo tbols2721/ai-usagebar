@@ -1,10 +1,12 @@
 //! NSStatusItem + WKWebView popover. macOS-only.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -16,8 +18,8 @@ use objc2::{AnyThread, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSAutoresizingMaskOptions, NSBezierPath, NSButton, NSColor,
-    NSCompositingOperation, NSEvent, NSEventMask, NSFont, NSFontAttributeName,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSCompositingOperation, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
     NSGlassEffectViewStyle, NSImage, NSImageScaling, NSPasteboard, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSScreen, NSStringDrawing, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
@@ -107,6 +109,8 @@ enum WorkerCmd {
 enum Theme {
     Light,
     Dark,
+    /// No pin: the window, and so WKWebView's prefers-color-scheme, follows the OS.
+    System,
 }
 
 /// Cache key for the native provider-logo image; only visible strip inputs matter.
@@ -131,6 +135,18 @@ impl Theme {
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
             _ => None,
+        }
+    }
+
+    /// The appearance a resize command asks for. System never pins the scheme
+    /// the page resolved: WKWebView reads prefers-color-scheme from this
+    /// window, so a pin left by Light or Dark would answer for the OS forever (#709).
+    fn from_resize(value: &Value) -> Option<Self> {
+        let theme = Self::parse(value.get("theme")?.as_str()?)?;
+        if value.get("system").and_then(Value::as_bool) == Some(true) {
+            Some(Self::System)
+        } else {
+            Some(theme)
         }
     }
 }
@@ -167,6 +183,11 @@ struct TrayState {
     popover_open: bool,
     /// The global mouse-down monitor, installed while the popover is open.
     outside_clicks: Option<Retained<AnyObject>>,
+    /// The local `flagsChanged` monitor, installed while the popover is open (#759).
+    command_keys: Option<Retained<AnyObject>>,
+    /// Command presses that monitor saw, shared with its block: a focus loss while one is
+    /// held, or just after, is a keyboard switch and closes the popover.
+    command_latch: Rc<Cell<super::blur::CommandLatch>>,
     /// The last hide caused by a mouse press, and when, in Cocoa points: the status item's
     /// mouse-up that follows a press on it then closes the popover instead of reopening it.
     last_press_hide: Option<(Instant, super::blur::PressHide)>,
@@ -178,7 +199,6 @@ struct TrayState {
     popover_height: f64,
     /// `[tray] width`; `None` is each style's own width.
     popover_width: Option<u16>,
-    theme: Theme,
     /// Last style the page reported; the AppKit material view shows only for `Native`.
     style: PopoverStyle,
     /// The AppKit material behind WKWebView, hidden while the style is Classic.
@@ -274,7 +294,6 @@ fn run_loop() -> Result<(), String> {
     let menu_bar_look = MenuBarLook::from_style(config.tray.menu_bar_style.as_deref());
     let tray = build_tray()?;
 
-    let theme = Theme::Light;
     let webview = build_webview(&window, proxy.clone()).ok();
     // #249: when the WKWebView could not be built there is no popover, and an
     // accessory app shows no app menu — attach the emergency menu so the status
@@ -302,11 +321,12 @@ fn run_loop() -> Result<(), String> {
         js_ready: false,
         popover_open: false,
         outside_clicks: None,
+        command_keys: None,
+        command_latch: Rc::new(Cell::new(super::blur::CommandLatch::new(false))),
         last_press_hide: None,
         last_anchor: None,
         popover_height: WINDOW_HEIGHT,
         popover_width: config.tray.width,
-        theme,
         style: PopoverStyle::Classic,
         native_background,
         facts,
@@ -358,11 +378,30 @@ fn run_loop() -> Result<(), String> {
                 event: WindowEvent::Focused(false),
                 ..
             } => {
-                if state.popover_open
-                    && super::blur::macos_verdict(mouse_button_down()) == super::blur::Verdict::Hide
-                {
-                    // A Hide verdict means a button is down.
-                    hide_popover_for_press(&mut state);
+                if state.popover_open {
+                    let button_down = mouse_button_down();
+                    let keyboard_switch = state.command_latch.get().keyboard_switch(Instant::now());
+                    if super::blur::macos_verdict(button_down, keyboard_switch)
+                        == super::blur::Verdict::Hide
+                    {
+                        if button_down {
+                            hide_popover_for_press(&mut state);
+                        } else {
+                            hide_popover(&mut state);
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                // While another app held focus the monitor missed its key events, so catch up
+                // with what the keyboard holds now.
+                if state.popover_open {
+                    let mut latch = state.command_latch.get();
+                    latch.resync(command_down());
+                    state.command_latch.set(latch);
                 }
             }
             Event::WindowEvent {
@@ -1343,12 +1382,10 @@ fn handle_ipc(state: &mut TrayState, body: &str, control_flow: &mut ControlFlow)
     }
 }
 
+/// `{"cmd":"resize","height":<logical px>,"theme":"light"|"dark","system":bool,"style":…}`.
+/// `system: true` unpins the window appearance; see [`Theme::from_resize`].
 fn handle_resize(state: &mut TrayState, value: &Value) {
-    if let Some(theme) = value
-        .get("theme")
-        .and_then(Value::as_str)
-        .and_then(Theme::parse)
-    {
+    if let Some(theme) = Theme::from_resize(value) {
         apply_theme(state, theme);
     }
     let mut resize = false;
@@ -1393,21 +1430,21 @@ fn resize_popover(state: &TrayState) {
     }
 }
 
-fn apply_theme(state: &mut TrayState, theme: Theme) {
-    state.theme = theme;
+fn apply_theme(state: &TrayState, theme: Theme) {
     let ptr = state.window.ns_window() as *mut NSWindow;
     if let Some(window) = unsafe { ptr.as_ref() } {
         // SAFETY: AppKit exports these immutable appearance names for the
         // lifetime of the process.
         let name = unsafe {
             match theme {
-                Theme::Light => NSAppearanceNameAqua,
-                Theme::Dark => NSAppearanceNameDarkAqua,
+                Theme::Light => Some(NSAppearanceNameAqua),
+                Theme::Dark => Some(NSAppearanceNameDarkAqua),
+                Theme::System => None,
             }
         };
-        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
-            window.setAppearance(Some(&appearance));
-        }
+        // `None` clears the pin, so the window inherits the OS appearance.
+        let appearance = name.and_then(NSAppearance::appearanceNamed);
+        window.setAppearance(appearance.as_deref());
     }
 }
 
@@ -1502,6 +1539,7 @@ fn show_popover(state: &mut TrayState) {
     state.window.set_visible(true);
     state.popover_open = true;
     watch_outside_clicks(state);
+    watch_command_key(state);
     if let Some(webview) = state.webview.as_ref() {
         let _ = webview.evaluate_script(&format!(
             "window.__AIUB_LOCKCLICKS__ && window.__AIUB_LOCKCLICKS__({CLICK_LOCK_MS})"
@@ -1522,6 +1560,7 @@ fn hide_popover(state: &mut TrayState) {
     state.window.set_visible(false);
     state.popover_open = false;
     stop_watching_outside_clicks(state);
+    stop_watching_command_key(state);
     // Closing lands the next open on the dashboard, so a screen choice still
     // waiting for `ready` is dropped too.
     state.pending_menu_action = None;
@@ -1568,6 +1607,50 @@ fn stop_watching_outside_clicks(state: &mut TrayState) {
 
 fn mouse_button_down() -> bool {
     NSEvent::pressedMouseButtons() != 0
+}
+
+/// Close on a keyboard switch (#759). Cmd+Tab and Cmd+Space take focus with no button down, the
+/// same way a Teams call or a system alert does; what tells them apart is the Command press
+/// that reaches the popover first. A local monitor sees only events dispatched to this process,
+/// so unlike a global key monitor it needs no Accessibility permission. The latch is seeded
+/// with the current state, so a Cmd-based shortcut that opened the popover does not arm it.
+fn watch_command_key(state: &mut TrayState) {
+    state
+        .command_latch
+        .set(super::blur::CommandLatch::new(command_down()));
+    if state.command_keys.is_some() {
+        return;
+    }
+    let latch = Rc::clone(&state.command_latch);
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit hands the monitor a valid event for the duration of the call.
+        let flags = unsafe { event.as_ref() }.modifierFlags();
+        let mut current = latch.get();
+        current.observe(
+            flags.contains(NSEventModifierFlags::Command),
+            Instant::now(),
+        );
+        latch.set(current);
+        // Pass the event on unchanged; the monitor only watches.
+        event.as_ptr()
+    });
+    // SAFETY: the block returns the event it was given, which is what a local monitor that
+    // does not consume events must return.
+    state.command_keys = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &block)
+    };
+}
+
+fn stop_watching_command_key(state: &mut TrayState) {
+    if let Some(monitor) = state.command_keys.take() {
+        // SAFETY: `monitor` is the object `addLocalMonitorForEventsMatchingMask:handler:`
+        // returned, which is exactly what `removeMonitor:` takes.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+    }
+}
+
+fn command_down() -> bool {
+    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command)
 }
 
 fn toggle_popover_from_keyboard(state: &mut TrayState) {
@@ -2307,5 +2390,34 @@ mod account_switch_tests {
         assert!(!account_switch_allowed(&accounts, "anthropic", "two"));
         accounts[0].switching = true;
         assert!(!account_switch_allowed(&accounts, DESKTOP_VENDOR, "two"));
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_theme_pins_the_window_appearance() {
+        let light = json!({"cmd": "resize", "theme": "light", "system": false});
+        let dark = json!({"cmd": "resize", "theme": "dark"});
+        assert!(Theme::from_resize(&light) == Some(Theme::Light));
+        assert!(Theme::from_resize(&dark) == Some(Theme::Dark));
+    }
+
+    #[test]
+    fn the_system_theme_unpins_whatever_the_page_resolved() {
+        // ASSERT: the resolved scheme is ignored. WKWebView reads it from the
+        // pinned window, so a pin left from Light resolves System to light.
+        for resolved in ["light", "dark"] {
+            let value = json!({"cmd": "resize", "theme": resolved, "system": true});
+            assert!(Theme::from_resize(&value) == Some(Theme::System));
+        }
+    }
+
+    #[test]
+    fn a_resize_without_a_theme_leaves_the_appearance_alone() {
+        assert!(Theme::from_resize(&json!({"cmd": "resize", "height": 400})).is_none());
+        assert!(Theme::from_resize(&json!({"theme": "sepia", "system": false})).is_none());
     }
 }

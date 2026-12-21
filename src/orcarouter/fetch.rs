@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::cache::{Cache, acquire_lock_async};
 use crate::error::{AppError, Result};
 use crate::usage::OrcaRouterSnapshot;
-use crate::vendor::{MAX_BODY_BYTES, read_body_capped};
+use crate::vendor::read_body_preserving_status;
 
 use super::types::{SubscriptionResponse, UsageResponse, combine};
 
@@ -50,8 +50,8 @@ pub async fn fetch_snapshot(
 
     let target = target_key(endpoints, api_key);
 
-    if let Some(bytes) = cache.fresh_payload(cache_ttl)?
-        && let Ok(outcome) = reuse_cache(&bytes, cache, false, &target)
+    if let Some(outcome) =
+        crate::outcome::fresh_cached(cache, cache_ttl, |bytes| parse_cache(bytes, &target))?
     {
         return Ok(outcome);
     }
@@ -105,11 +105,6 @@ fn fallback_with_error(
     crate::outcome::fallback(cache, last_error, original, |bytes| {
         parse_cache(bytes, target)
     })
-}
-
-fn reuse_cache(bytes: &[u8], cache: &Cache, stale: bool, target: &str) -> Result<FetchOutcome> {
-    let snap = parse_cache(bytes, target)?;
-    Ok(crate::outcome::Outcome::cached(snap, cache, stale))
 }
 
 fn serde_repr(snap: &OrcaRouterSnapshot) -> serde_json::Value {
@@ -208,7 +203,7 @@ async fn fetch_one<T: for<'de> serde::Deserialize<'de>>(
     .map_err(|_| AppError::Transport(format!("orcarouter timeout: {url}")))??;
 
     let status = resp.status();
-    let bytes = read_body_capped(resp, MAX_BODY_BYTES).await?;
+    let bytes = read_body_preserving_status(resp).await?;
 
     if !status.is_success() {
         let body = String::from_utf8_lossy(&bytes).chars().take(200).collect();
@@ -496,6 +491,49 @@ mod tests {
 
         let stored = std::fs::read_to_string(cache.payload_path()).unwrap();
         assert!(!stored.contains("sk-orca-new"), "cache leaked the API key");
+    }
+
+    /// The previous key's card is refused, but an active 429 backoff still
+    /// holds: the refresh waits it out instead of calling either endpoint.
+    #[tokio::test]
+    async fn cache_from_another_key_waits_out_the_backoff() {
+        let mut server = mockito::Server::new_async().await;
+        let usage = server
+            .mock("GET", "/v1/dashboard/billing/usage")
+            .expect(0)
+            .create_async()
+            .await;
+        let subscription = server
+            .mock("GET", "/v1/dashboard/billing/subscription")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let (_td, cache) = cache_fixture();
+        let endpoints = endpoints_for(&server);
+        let seed = serde_json::json!({
+            "target": target_key(&endpoints, "sk-orca-old"),
+            "snapshot": { "spent_cents": 99999, "limit_cents": 100000, "access_until": null },
+        });
+        let bytes = serde_json::to_vec(&seed).unwrap();
+        cache.write_payload(&bytes).unwrap();
+        cache.write_last_error(429, "rate limited");
+        let deadline = std::fs::read(cache.retry_after_path()).unwrap();
+
+        let err = fetch_snapshot(
+            &reqwest::Client::new(),
+            "sk-orca-new",
+            &cache,
+            &endpoints,
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Http { status: 429, .. }), "{err:?}");
+        usage.assert_async().await;
+        subscription.assert_async().await;
+        assert_eq!(cache.maybe_payload().unwrap().unwrap(), bytes);
+        assert_eq!(std::fs::read(cache.retry_after_path()).unwrap(), deadline);
     }
 
     #[test]

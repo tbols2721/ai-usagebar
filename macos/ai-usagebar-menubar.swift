@@ -105,6 +105,10 @@ let POINT_CRITICAL_MIN = 10
 // weekly accounts). `{ull_balance}` (69) carries MartLLM's available USD.
 // `{explabs_balance}` (70) carries Experiential Labs's wallet balance.
 // {fw_monthly_cost} (71) carries Fireworks' rated month-to-date USD cost.
+// {ve_usd} (72) carries Venice's USD balance.
+// {okd_monthly_pct} / {okd_monthly_reset} (73-74) carry OpenKodo's monthly pool.
+// {bf16_balance} (75) carries BF16's available USD balance.
+// {oai_spend_pct} / {oai_spend_reset} (76-77) carry Codex Business individual spending limits.
 // A final literal sentinel absorbs the widget's stale
 // suffix, preserving these fields.
 let FORMAT = "{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_reset};;" +
@@ -127,7 +131,8 @@ let FORMAT = "{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_rese
              "{cline_30d_pct};;{cline_30d_reset};;" +
              "{mst_monthly_pct};;{mst_monthly_reset};;" +
              "{synthetic_pct};;{synthetic_reset};;" +
-             "{kimi_monthly_pct};;{kimi_monthly_reset};;{ull_balance};;{explabs_balance};;{fw_monthly_cost}"
+             "{kimi_monthly_pct};;{kimi_monthly_reset};;{ull_balance};;{explabs_balance};;{fw_monthly_cost};;{ve_usd};;" +
+             "{okd_monthly_pct};;{okd_monthly_reset};;{bf16_balance};;{oai_spend_pct};;{oai_spend_reset}"
 
 let FORMAT_WITH_SENTINEL = FORMAT + ";;__aiub_end__"
 
@@ -508,7 +513,7 @@ struct Snapshot {
     /// Label for that bar: the scoped model name ("Fable") or "Sonnet only".
     let sonnetLabel: String
     let extra: (pct: Int, spent: String, limit: String)?
-    /// Antigravity's optional fourth rate-limit window (Claude & GPT OSS
+    /// Antigravity's optional fourth rate-limit window (Third-party models
     /// weekly). This is distinct from `extra`, which is a monetary budget.
     var secondaryWeekly: Window? = nil
     var secondaryWeeklyLabel: String = ""
@@ -625,6 +630,17 @@ func parse(_ text: String, vendor: String) -> Snapshot? {
             sonnet = w
             sonnetLabel = "Monthly"
         }
+    } else if vendor == "openkodo" {
+        if let w = quotaWindow(73, 74, -1) {
+            sonnet = w
+            sonnetLabel = "Monthly"
+        }
+    } else if vendor == "openai" {
+        if (quotaWindow(1, 2, 13) != nil || quotaWindow(3, 4, 14) != nil),
+           let w = quotaWindow(76, 77, -1) {
+            sonnet = w
+            sonnetLabel = "Individual limit"
+        }
     }
     let spent = t(8)
     let limit = t(9)
@@ -647,6 +663,8 @@ func parse(_ text: String, vendor: String) -> Snapshot? {
     case "martllm": balanceFieldIndex = 69
     case "explabs": balanceFieldIndex = 70
     case "fireworks": balanceFieldIndex = 71
+    case "venice": balanceFieldIndex = 72
+    case "bf16": balanceFieldIndex = 75
     default: balanceFieldIndex = nil
     }
     let balance = balanceFieldIndex.flatMap { t($0).isEmpty ? nil : t($0) }
@@ -816,6 +834,22 @@ func parse(_ text: String, vendor: String) -> Snapshot? {
         weeklyTag = "vibe"
         sessionLabel = "API budget"
         weeklyLabel = "Vibe budget"
+    case "openai":
+        if sessionWindow == nil, quotaWindow(3, 4, 14) == nil,
+           let spend = quotaWindow(76, 77, -1) {
+            sessionWindow = spend
+            weeklyWindow = nil
+            sessionTag = "sp"
+            weeklyTag = "7d"
+            sessionLabel = "Individual limit"
+            weeklyLabel = ""
+        } else {
+            weeklyWindow = quotaWindow(3, 4, 14)
+            sessionTag = "5h"
+            weeklyTag = "7d"
+            sessionLabel = "Session"
+            weeklyLabel = "Weekly"
+        }
     default:
         weeklyWindow = quotaWindow(3, 4, 14)
         sessionTag = "5h"
@@ -970,40 +1004,54 @@ func configPathTOML() -> String {
     return "\(NSHomeDirectory())/.config/ai-usagebar/config.toml"
 }
 
+/// Strip a line comment while preserving hashes inside quoted TOML values.
+func tomlLineWithoutComment(_ line: String) -> String {
+    var result = ""
+    var quote: Character?
+    var escaped = false
+    for ch in line {
+        if let active = quote {
+            result.append(ch)
+            if active == "\"", escaped {
+                escaped = false
+            } else if active == "\"", ch == "\\" {
+                escaped = true
+            } else if ch == active {
+                quote = nil
+            }
+        } else if ch == "#" {
+            break
+        } else {
+            result.append(ch)
+            if ch == "\"" || ch == "'" { quote = ch }
+        }
+    }
+    return result
+}
+
 /// Read a single `key` under `[section]` from TOML text. Pure (no filesystem)
 /// so key parsing is testable. Handles quoted strings, bare booleans
 /// (`show_default_account = true`), inline comments, and `api_key_env`.
 func tomlValueInText(_ text: String, section: String, key: String) -> String? {
     var inSection = false
-    for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-        let line = String(raw).trimmingCharacters(in: .whitespaces)
+    for raw in text.components(separatedBy: .newlines) {
+        let line = tomlLineWithoutComment(raw).trimmingCharacters(in: .whitespaces)
         if line.hasPrefix("[") {
             inSection = line == "[\(section)]"
             continue
         }
-        guard inSection, !line.hasPrefix("#") else { continue }
+        guard inSection, !line.isEmpty else { continue }
         let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == key else { continue }
-        // A `#` starts a comment only outside quotes. Check for a quoted value
-        // first so `api_key = "sk-abc#def"` keeps its embedded `#` instead of
-        // being truncated into an unterminated string.
+        // Comment removal above preserves hashes inside quoted values.
         let value = parts[1].trimmingCharacters(in: .whitespaces)
         if let quote = value.first, quote == "\"" || quote == "'" {
             let content = value.dropFirst()
             guard let end = content.firstIndex(of: quote) else { continue }
             return String(content[..<end])
         }
-        // Unquoted value: strip a trailing inline comment —
-        // `show_default_account = true # per-account` is a bare boolean,
-        // not a string starting with '#'.
-        var bare = value
-        if let hash = bare.firstIndex(of: "#") {
-            bare = String(bare[..<hash]).trimmingCharacters(in: .whitespaces)
-        }
-        // Bare tokens (booleans, numbers) reach here. Only `true`/`false` are
-        // meaningful for the keys this reader serves; everything else is left
-        // for the caller to ignore.
-        return bare
+        // Leave bare booleans and numbers for the caller to interpret.
+        return value
     }
     return nil
 }
@@ -1012,30 +1060,6 @@ func tomlValueInText(_ text: String, section: String, key: String) -> String? {
 /// native app is a single dependency-free Swift file), but accepts multiline
 /// arrays and rejects malformed values instead of silently widening Overview.
 func tomlStringArrayInText(_ text: String, section: String, key: String) -> [String]? {
-    func withoutComment(_ line: String) -> String {
-        var result = ""
-        var quote: Character?
-        var escaped = false
-        for ch in line {
-            if let active = quote {
-                result.append(ch)
-                if active == "\"", escaped {
-                    escaped = false
-                } else if active == "\"", ch == "\\" {
-                    escaped = true
-                } else if ch == active {
-                    quote = nil
-                }
-            } else if ch == "#" {
-                break
-            } else {
-                result.append(ch)
-                if ch == "\"" || ch == "'" { quote = ch }
-            }
-        }
-        return result
-    }
-
     func hasClosingBracket(_ value: String) -> Bool {
         var quote: Character?
         var escaped = false
@@ -1060,7 +1084,7 @@ func tomlStringArrayInText(_ text: String, section: String, key: String) -> [Str
     var inSection = false
     var rawValue: String?
     for rawLine in text.components(separatedBy: .newlines) {
-        let line = withoutComment(rawLine).trimmingCharacters(in: .whitespaces)
+        let line = tomlLineWithoutComment(rawLine).trimmingCharacters(in: .whitespaces)
         if let current = rawValue {
             let joined = current + " " + line
             rawValue = joined
@@ -1165,7 +1189,7 @@ func accountLabels(inTOML text: String, vendor: String) -> [String] {
     for rawLine in text.components(separatedBy: .newlines) {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
         if line.hasPrefix("[") {
-            inBlock = line == header
+            inBlock = tomlLineWithoutComment(line).trimmingCharacters(in: .whitespaces) == header
             continue
         }
         guard inBlock, line.hasPrefix("label") else { continue }
@@ -1367,15 +1391,20 @@ func filterOverviewEntries(_ entries: [MenuEntry], requested: [String]?) -> [Men
 
 /// The selectable entries, in menu order: every enabled+configured vendor,
 /// with Claude, Codex and the API-key vendors expanded into named accounts.
-/// Claude and the API-key vendors honor `show_default_account`. `active` stays listed even when
+/// Every vendor with named accounts honors `show_default_account`. `active` stays listed even when
 /// unconfigured — same rule the per-vendor list always had.
+/// `showDefaultSetting` reads one section's `show_default_account` from the config, so a test
+/// can supply its own.
 func vendorEntries(active: String,
                    usageAccounts: [UsageAccount]? = nil,
                    catalog: [VendorCatalogEntry] = vendorCatalog,
                    codexLabels: () -> [String] = codexAccountLabels,
                    copilotLabels: () -> [String] = copilotAccountLabels,
                    devinLabels: () -> [String] = devinAccountLabels,
-                   apiKeyLabels: (String) -> [String] = apiKeyAccountLabels) -> [MenuEntry] {
+                   apiKeyLabels: (String) -> [String] = apiKeyAccountLabels,
+                   showDefaultSetting: (String) -> String? = {
+                       configValueTOML($0, "show_default_account")
+                   }) -> [MenuEntry] {
     var out: [MenuEntry] = []
     for v in catalog where v.enabled {
         if v.id == "anthropic" {
@@ -1386,29 +1415,33 @@ func vendorEntries(active: String,
                 UsageAccount(label: $0, desktop: false)
             }
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("anthropic", "show_default_account"),
+                configValue: showDefaultSetting("anthropic"),
                 hasAccounts: !accounts.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
             }
             out.append(contentsOf: claudeAccountMenuEntries(accounts))
         } else if v.id == "openai" {
-            // Named auth files work independently of the default Codex login.
-            // Codex has no show_default_account option: keep the existing
-            // default-entry visibility rule, then append every named account.
-            if v.id == active || v.configured {
+            // Named auth files work independently of the default Codex login,
+            // which `show_default_account = false` hides once there are named
+            // accounts, as Rust's tabs do.
+            let labels = codexLabels()
+            let showDefault = showDefaultAccount(
+                configValue: showDefaultSetting("openai"),
+                hasAccounts: !labels.isEmpty)
+            if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
             }
-            out.append(contentsOf: codexLabels().map {
+            out.append(contentsOf: labels.map {
                 MenuEntry(id: "openai@" + $0, name: "\(v.name) · \($0)")
             })
         } else if v.id == "copilot" {
-            // Unlike Codex, Copilot does have show_default_account: the
+            // Like Codex, Copilot has show_default_account: the
             // unnamed entry is the active `gh` account, which duplicates
             // whichever named account happens to be active.
             let labels = copilotLabels()
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("copilot", "show_default_account"),
+                configValue: showDefaultSetting("copilot"),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
@@ -1419,7 +1452,7 @@ func vendorEntries(active: String,
         } else if v.id == "devin" {
             let labels = devinLabels()
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("devin", "show_default_account"),
+                configValue: showDefaultSetting("devin"),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
@@ -1430,7 +1463,7 @@ func vendorEntries(active: String,
         } else if API_KEY_ACCOUNT_VENDORS.contains(v.id) {
             let labels = apiKeyLabels(v.id)
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML(v.id, "show_default_account"),
+                configValue: showDefaultSetting(v.id),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
@@ -3020,8 +3053,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let snap = parse(text, vendor: baseVendorId(VENDOR)) else {
             lastSnapshot = nil
-            let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
-            statusItem.button?.attributedTitle = run(stripMarkup(text), menuBarTextColor(appearance))  // Loading… / ⚠
+            for item in rows.values { item.isHidden = true }
+            if let button = statusItem?.button {
+                button.attributedTitle = run(stripMarkup(text), menuBarTextColor(button.effectiveAppearance))
+            }
             let errorMsg = (obj["tooltip"] as? String).flatMap { $0.isEmpty ? nil : stripMarkup($0) }
                 ?? "\(entryDisplayName(VENDOR)) · \(stripMarkup(text))"
             headerItem.attributedTitle = run(errorMsg, .labelColor, NSFont.boldSystemFont(ofSize: 13))

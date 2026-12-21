@@ -30,12 +30,12 @@ that carries an error shows that error instead of a 0% bar. A window the
 report omits is left out rather than drawn as empty.
 
 Antigravity is the first vendor with **two independent quota pools** (Gemini,
-and Claude & GPT OSS), each carrying its own 5-hour and weekly window. The menu
+and Third-party models), each carrying its own 5-hour and weekly window. The menu
 shows the report's `Session` and `Weekly` headings with one row per pool, and
 the **top bar** draws one segment per pool per window — see [Two-pool vendors](#two-pool-vendors).
 Quota is read locally first, from the app, IDE or an interactive `agy`
 session. If there is no local server or its `agy` session cannot be queried,
-the binary can use the saved sign-in via `agy` or the Cloud Code API. A
+the binary can use the saved sign-in via `agy`. A
 running product that is signed out reports that error instead. See the
 [modern GNOME extension notes](../gnome-extension/README.md#vendor-scope)
 for the shared fallback behavior.
@@ -100,7 +100,7 @@ surface and the value computations against the ESM frontend.
 The **top bar** runs:
 
 ```
-ai-usagebar --vendor <vendor> --format '{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_reset};;{sonnet_pct};;{sonnet_reset};;{extra_pct};;{extra_spent};;{extra_limit};;{scoped_model};;{scoped_pct};;{scoped_reset};;{session_elapsed};;{weekly_elapsed};;{scoped_elapsed};;{vendor_short};;{extra_model};;{extra_reset};;{extra_elapsed};;{session_model};;{weekly_model};;__aiub_end__'
+ai-usagebar --vendor <vendor> --format '{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_reset};;{sonnet_pct};;{sonnet_reset};;{extra_pct};;{extra_spent};;{extra_limit};;{scoped_model};;{scoped_pct};;{scoped_reset};;{session_elapsed};;{weekly_elapsed};;{scoped_elapsed};;{vendor_short};;{extra_model};;{extra_reset};;{extra_elapsed};;{session_model};;{weekly_model};;{oai_spend_pct};;__aiub_end__'
 ```
 
 parses the Waybar JSON (`{text, tooltip, class}`), extracts the formatted

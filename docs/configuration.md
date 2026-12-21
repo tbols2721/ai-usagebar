@@ -1,9 +1,17 @@
 # Configuration reference
 
-The config file is `~/.config/ai-usagebar/config.toml`. All fields are optional.
-Claude, Codex, Z.AI, and OpenRouter are enabled by default; other providers are
-opt-in. The commented example shows the defaults and provider-specific
-settings.
+The config file is `$XDG_CONFIG_HOME/ai-usagebar/config.toml` on Linux
+(`~/.config/ai-usagebar/config.toml` when `XDG_CONFIG_HOME` is unset) and
+`~/Library/Application Support/ai-usagebar/config.toml` on macOS. If that file
+does not exist, an existing `~/.config/ai-usagebar/config.toml` is read
+instead; it is never moved. On Windows, use
+`%APPDATA%\ai-usagebar\config\config.toml`. All fields are optional.
+Claude, Codex, Z.AI, and
+OpenRouter are enabled by default; other providers are opt-in. The commented
+example shows the defaults and provider-specific settings.
+
+For Antigravity credentials and supported integrations, see
+[Google's Antigravity FAQ](https://antigravity.google/docs/faq).
 
 Muse Code subscription quotas use the official CLI's existing file-based
 OAuth login. Enable `[muse-code] enabled = true`, optionally with a
@@ -32,12 +40,12 @@ you make while the check is running.
 # Which vendor the widget shows when --vendor is omitted, AND which tab
 # is selected when the TUI opens. Defaults to anthropic when not set.
 # Only a vendor that is enabled can be primary.
-# primary = "anthropic"   # any vendor slug, e.g. anthropic | openai | copilot | ollama | cline
-#                         # | zai | openrouter | deepseek | deepinfra | kimi | kilo | novita
-#                         # | moonshot | grok | supergrok | grokbot | antigravity | cursor
-#                         # | minimax | kiro | nous | opencode-go | commandcode
-#                         # | orcarouter | modelstudio | lyceum | martllm | explabs | fireworks | devin | cline | muse-code | droid
-#                         # | synthetic | mistral
+# primary = "anthropic"   # any vendor slug, e.g. anthropic | anthropic_api | openai | copilot
+#                         # | ollama | zai | openrouter | deepseek | deepinfra | kimi | kilo | novita
+#                         # | synthetic | deeprelay | mistral | moonshot | grok | supergrok | grokbot
+#                         # | antigravity | cursor | minimax | kiro | nous | opencode-go | commandcode
+#                         # | orcarouter | modelstudio | lyceum | martllm | explabs | fireworks | devin
+#                         # | cline | muse-code | droid | venice | bf16 | openkodo
 # Which vendors the Overview lists, in this order. The TUI tab bar leads with
 # the same list; enabled vendors left off it follow in the canonical order.
 # Omit for every enabled vendor. A repeated slug keeps its first occurrence;
@@ -80,7 +88,8 @@ enabled = false           # opt in, then press c in ai-usagebar-tui
 # Quota-threshold desktop notifications. On by default at 97%: a window that
 # crosses the threshold raises one notification per crossing (Linux uses
 # notify-send; macOS uses Notification Center; Windows delivery follows). A window re-arms only when
-# usage drops 7 points below the threshold or its reset moves later, and
+# usage drops 7 points below the threshold (0% for thresholds of 7 or less)
+# or its reset moves later, and
 # banked reset credits (Codex, SuperGrok) notify 48h before they expire.
 # [notifications]
 # enabled = true    # false turns every quota/expiry notification off
@@ -202,6 +211,21 @@ enabled = true              # disabled by default; enable after setting a key
 api_key_env = "MARTLLM_API_KEY"
 # api_key = "..."           # inline fallback; chmod 600 the file if used
 
+[venice]
+enabled = true              # disabled by default; use an inference key
+api_key_env = "VENICE_API_KEY"
+# api_key = "..."           # inline fallback; chmod 600 the file if used
+
+[bf16]
+enabled = true              # disabled by default; enable after setting a key
+api_key_env = "BF16_API_KEY"
+# api_key = "..."           # inline fallback; chmod 600 the file if used
+
+[openkodo]
+enabled = true              # disabled by default; enable after setting a key
+api_key_env = "OPENKODO_API_KEY"
+# api_key = "ok_live_..."   # inline fallback; chmod 600 the file if used
+
 [fireworks]
 enabled = true              # disabled by default
 account_id = "my-account"    # explicit account ID from the Fireworks console
@@ -266,10 +290,12 @@ enabled = true             # disabled by default; enable once you've run `grok l
 # does not report the SuperGrok weekly pool. See docs/grok.md.
 # No API key of its own: billing uses the `key` already in auth.json
 # (read-only, sent in an Authorization header, never copied or rewritten).
-# Billing is the CLI's HTTPS endpoint, or its ACP process as fallback;
-# remaining resets are a separate grok.com RPC that can fail on its own.
-# Defaults to $GROK_HOME/bin/grok or ~/.grok/bin/grok. Override only when the
-# trusted official binary was installed elsewhere.
+# Billing is the CLI's HTTPS endpoint, or `grok usage --json` and then its ACP
+# process as fallbacks; remaining resets are a separate grok.com RPC that can
+# fail on its own.
+# Defaults to $GROK_HOME/bin/grok or ~/.grok/bin/grok (or ~/.local/bin/grok
+# when symlinked into $GROK_HOME on a 2.x unified install). Override only when
+# the trusted official binary was installed elsewhere.
 # grok_binary = "/opt/grok/bin/grok"
 # Cache-scope fingerprint inputs. config.toml is read as opaque bytes only;
 # auth.json is also read for its billing `key`. Neither is copied or written.
@@ -278,13 +304,16 @@ enabled = true             # disabled by default; enable once you've run `grok l
 
 [grokbot]
 enabled = false            # disabled by default; enable after signing in to the app
-# Grok Bot desktop app's weekly included-usage pool (Linux and macOS).
-# Distinct from `[grok]` (Management API prepaid dollars) and `[supergrok]`
-# (Grok Build subscription). No API key: the credential is the app's own
-# session in sand-secrets.json, read-only. Default:
-# ~/.config/Grok Bot/sand-secrets.json (Linux) or
-# ~/Library/Application Support/Grok Bot/sand-secrets.json (macOS).
-# Refreshed tokens persist only in ai-usagebar's cache, never back to the app's file.
+# Grok Bot desktop app's weekly included usage. The Management API balance
+# and Grok Build subscription have separate providers, `[grok]` and `[supergrok]`.
+# The desktop app supplies the sign-in. No API key is needed.
+# ai-usagebar reads the session from the platform's default path
+# ~/.config/Grok Bot/sand-secrets.json (Linux)
+# ~/Library/Application Support/Grok Bot/sand-secrets.json (macOS)
+# %APPDATA%\Grok Bot\sand-secrets.json (Windows)
+# On Windows, the app's Local State file must be beside sand-secrets.json,
+# even with a secrets_path override. Both files stay read-only.
+# Refreshed tokens persist only in ai-usagebar's cache.
 # secrets_path = "~/Library/Application Support/Grok Bot/sand-secrets.json"
 
 [antigravity]
@@ -292,12 +321,16 @@ enabled = false            # opt in after signing in with Antigravity
 # Antigravity is read locally first: the running desktop product or `agy`
 # language server supplies quota over its loopback RPC. When that source is
 # unavailable — including `agy` sessions whose CSRF token is not published —
-# ai-usagebar asks `agy -p "/quota"` when `agy` is installed (at most every two
-# minutes), and otherwise uses the saved Google session and the Cloud Code API.
+# ai-usagebar asks `agy usage --json` on CLI 1.5.22+ or `agy -p "/quota"` on
+# older versions (at most every two minutes). Otherwise the last usable
+# reading is shown as stale.
 # By default `agy` is discovered on `PATH` and in `~/.local/bin`. Set
 # `agy_binary = "~/.local/bin/agy"` to pin the exact executable.
 # The session is read-only from either the OS keyring or the CLI file:
-# ~/.gemini/antigravity-cli/antigravity-oauth-token
+# ~/.gemini/antigravity-cli/antigravity-oauth-token-unified (agy 1.5.30+)
+# or ~/.gemini/antigravity-cli/antigravity-oauth-token (older versions).
+# If both are found and cannot be confirmed as the same account, no new
+# fallback reading is fetched. Sign out of agy and then sign back in.
 # oauth_client_id = "<public installed-app client id>"
 # oauth_client_secret = "<public installed-app client secret>"
 # The OAuth client is needed only to refresh an expired saved session.
@@ -310,6 +343,15 @@ enabled = false            # opt in after signing in with Antigravity
 # sign-in is managed separately — a signed-out IDE answers 401/403, which
 # outranks and masks a working `agy` session (#405). No effect on Windows,
 # where the IDE's server cannot be told apart from the 2.0 app's on disk.
+#
+# oauth_fallback = true opts in to the direct Google Cloud Code OAuth fallback
+# (default: false). By default, only local/official sources are used (status
+# line, loopback `language_server` RPC, and the `agy` quota command): ai-usagebar
+# never sends OAuth requests to `cloudcode-pa.googleapis.com` (including plan
+# lookups) or refreshes Google OAuth tokens. When no local source answers, the
+# last cached reading is kept stale if available.
+# Leave the fallback disabled unless your agreement with Google expressly
+# permits third-party use of its saved OAuth credentials.
 
 [cursor]
 enabled = true             # disabled by default; enable once you've signed in to Cursor
@@ -500,11 +542,12 @@ the enable switch and
 threshold in Preferences. Windows delivery is planned for a later release.
 
 One crossing is one notification. A key re-arms only when usage drops 7
-percentage points below the threshold (97 → below 90) or when the window's
-reset moves to a later instant by more than an hour and a half — a smaller move
-is the same window reported again, since vendors report the instant with
-sub-second drift between fetches and a rolling window slides it forward with
-the refresh interval — and the dedupe state lives in
+percentage points below the threshold (97 → below 90; for thresholds of 7 or
+less, when usage falls to 0%) or when the window's
+reset advances by more than an hour and a half in one step. Smaller forward
+moves update the comparison point, so a rolling reset that advances five
+minutes per refresh does not trigger another alert after 95 minutes.
+The dedupe state lives in
 `~/.cache/ai-usagebar/notifications.json` behind the same file locking as the
 vendor caches. Banked reset credits (Codex, SuperGrok) also notify once, 48
 hours before each credit expires. Bodies carry only vendor-reported reset or
@@ -536,9 +579,28 @@ the currency that vendor already reports:
 display_limit = 200        # you topped up $200 and want to watch it burn down
 ```
 
-It must be finite and greater than zero; anything else fails at load with the
-offending section named. There is no default and no built-in figure: leave it
-out and nothing changes.
+The limit must be finite and greater than zero; anything else fails at load
+with the offending section named. There is no built-in limit: leave it out
+and nothing changes.
+
+For DeepSeek, save a currency preference in the same configuration file:
+
+```toml
+[deepseek]
+currency = "CNY"          # "USD" or "CNY", case-insensitive
+```
+
+It applies to the default and all named DeepSeek accounts in the tray, TUI,
+reports, and widget, regardless of the environment used to launch them. An
+explicit config value takes precedence over `DEEPSEEK_CURRENCY`; when config
+omits it, the existing environment variable still works. Both accept
+surrounding whitespace. Omit the setting and unset the variable to keep the
+automatic USD-first selection with CNY as a fallback.
+
+An explicit currency must be present in the API response; it is not converted
+or replaced by the other currency. Changing it requires a new reading and
+still honors any active rate-limit cooldown. Specify `display_limit` in the
+units of the selected balance.
 
 DeepInfra also shows the current calendar-month spend and the account's monthly
 spending limit when the API supplies one. Its `display_limit` affects only the
@@ -591,6 +653,25 @@ under the meter and moves the percentage and the detail line to its hover text;
 `"percent"` keeps the popover's used/left toggle. Waybar and GNOME build their
 bar text from the per-vendor formats, so `headline` does not reach them.
 
+### Antigravity CLI quota
+
+If the desktop widget shows stale Antigravity usage, check which `agy`
+executable the widget can find. Desktop apps can have a different `PATH`
+from your shell. Set `agy_binary` under `[antigravity]` to select a specific
+installation, then check that executable's `--version` output.
+
+When the local server is unavailable, ai-usagebar selects one quota command
+based on the CLI version.
+
+- With a recognized version of 1.5.22 or later, it uses `agy usage --json`.
+- With an older or unrecognized version, it uses
+  `agy -p "/quota" --output-format json`. This was also the CLI command
+  in ai-usagebar 1.58.0, regardless of the installed `agy` version.
+
+The CLI fallback checks quota at most once every two minutes. If it fails,
+ai-usagebar waits ten minutes before trying it again. During that wait
+a usable previous reading appears as stale.
+
 ### Mistral
 
 Mistral reads the monthly API and Vibe Code budgets from the billing routes the
@@ -618,6 +699,12 @@ command `gh auth token`. ai-usagebar never parses GitHub CLI configuration or
 credential stores and never writes the OAuth token to its config or cache.
 The helper runs asynchronously with a five-second deadline, so a slow or
 wedged OS credential store cannot freeze the TUI.
+
+If `gh` can't be found on `PATH` on macOS, ai-usagebar also checks
+`/opt/homebrew/bin/gh` and `/usr/local/bin/gh`, preferring the prefix for the
+app's architecture. This lets the tray find Homebrew without a shell's
+environment. Set `[copilot] gh_binary` to a full path to use only that
+executable, including when Homebrew is installed in a custom location.
 
 `GITHUB_COPILOT_TOKEN` is an optional explicit environment override. It takes
 precedence over `gh auth token`, which can be useful for a managed runtime that

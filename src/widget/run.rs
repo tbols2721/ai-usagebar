@@ -145,7 +145,7 @@ async fn build_output(cli: &Cli) -> Result<WaybarOutput> {
     // A broken config is reported through the `⚠` fallback (still exit 0)
     // rather than silently reverting to the default vendor set — otherwise a
     // typo'd section shows another account's usage with no diagnostic.
-    let config = Config::load()?;
+    let config = crate::config::RuntimeConfig::load()?;
     let vendor = cli.resolved_vendor(&config);
     validate_vendor_options(cli, vendor)?;
     if !dispatch_is_eligible(cli, &config, vendor) {
@@ -184,6 +184,9 @@ async fn build_output(cli: &Cli) -> Result<WaybarOutput> {
         Vendor::Lyceum => lyceum_output(cli, &config).await,
         Vendor::ExperientialLabs => explabs_output(cli, &config).await,
         Vendor::MartLlm => martllm_output(cli, &config).await,
+        Vendor::Venice => venice_output(cli, &config).await,
+        Vendor::Bf16 => bf16_output(cli, &config).await,
+        Vendor::OpenKodo => openkodo_output(cli, &config).await,
         Vendor::Fireworks => fireworks_output(cli, &config).await,
         Vendor::ModelStudio => modelstudio_output(cli, &config).await,
         Vendor::Devin => devin_output(cli, &config).await,
@@ -464,8 +467,7 @@ async fn orcarouter_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
 
 /// Antigravity authenticates through whichever local product is running (the
 /// 2.0 app, the `agy` CLI, or the IDE) — there is no API key to resolve. With
-/// none running, the Google session it saved is used instead; the config only
-/// supplies the OAuth client that session is refreshed with.
+/// none running, the CLI can provide quota. Direct Google OAuth is opt-in.
 async fn antigravity_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
     let client = http_client()?;
     let cache = vendor_cache(cli, "antigravity")?;
@@ -473,13 +475,14 @@ async fn antigravity_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> 
         config.antigravity.oauth_client_id.as_deref(),
         config.antigravity.oauth_client_secret.as_deref(),
     );
-    let outcome = match antigravity::fetch_snapshot(
+    let outcome = match antigravity::fetch::fetch_snapshot_with_policy(
         &client,
         &cache,
         DEFAULT_TTL,
         oauth.as_ref(),
         config.antigravity.agy_binary.as_deref(),
         config.antigravity.ide_language_server,
+        config.antigravity.oauth_fallback,
     )
     .await
     {
@@ -899,6 +902,75 @@ async fn martllm_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
     ))
 }
 
+async fn venice_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
+    let (api_key, cache) = api_key_target(cli, config, VendorId::Venice)?;
+    let client = http_client()?;
+    let outcome = match fetch_api_keyed(
+        crate::venice::fetch_snapshot(&client, &api_key, &cache, DEFAULT_TTL),
+        &api_key,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_transient() => {
+            return Ok(WaybarOutput::loading(cli.icon.as_deref()));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(crate::venice::vendor::render(
+        &outcome,
+        &theme_from_cli(cli),
+        &RenderOpts::from_cli(cli),
+        Utc::now(),
+    ))
+}
+
+async fn bf16_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
+    let (api_key, cache) = api_key_target(cli, config, VendorId::Bf16)?;
+    let client = http_client()?;
+    let outcome = match fetch_api_keyed(
+        crate::bf16::fetch_snapshot(&client, &api_key, &cache, DEFAULT_TTL),
+        &api_key,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_transient() => {
+            return Ok(WaybarOutput::loading(cli.icon.as_deref()));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(crate::bf16::vendor::render(
+        &outcome,
+        &theme_from_cli(cli),
+        &RenderOpts::from_cli(cli),
+        Utc::now(),
+    ))
+}
+
+async fn openkodo_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
+    let (api_key, cache) = api_key_target(cli, config, VendorId::OpenKodo)?;
+    let client = http_client()?;
+    let outcome = match fetch_api_keyed(
+        crate::openkodo::fetch_snapshot(&client, &api_key, &cache, DEFAULT_TTL),
+        &api_key,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_transient() => {
+            return Ok(WaybarOutput::loading(cli.icon.as_deref()));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(crate::openkodo::vendor::render(
+        &outcome,
+        &theme_from_cli(cli),
+        &RenderOpts::from_cli(cli),
+        Utc::now(),
+    ))
+}
+
 async fn fireworks_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
     let (key, cache) = api_key_target(cli, config, VendorId::Fireworks)?;
     let account = config.fireworks.account_id.as_deref().unwrap_or_default();
@@ -1196,13 +1268,21 @@ fn api_key_target(cli: &Cli, config: &Config, vendor: VendorId) -> Result<(Strin
     Ok((api_key, cache))
 }
 
-async fn deepseek_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
+async fn deepseek_output(cli: &Cli, config: &crate::config::RuntimeConfig) -> Result<WaybarOutput> {
     let (api_key, cache) = api_key_target(cli, config, VendorId::Deepseek)?;
     let client = http_client()?;
     let endpoints = deepseek::fetch::Endpoints::default();
     let outcome = match fetch_api_keyed(
         async {
-            deepseek::fetch_snapshot(&client, &api_key, &cache, &endpoints, DEFAULT_TTL).await
+            deepseek::fetch::fetch_configured_snapshot(
+                &client,
+                &api_key,
+                &cache,
+                &endpoints,
+                DEFAULT_TTL,
+                config.preferences.deepseek_currency,
+            )
+            .await
         },
         &api_key,
     )

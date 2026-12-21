@@ -86,6 +86,9 @@ pub struct Config {
     pub deeprelay: DeepRelayConfig,
     pub explabs: ExperientialLabsConfig,
     pub martllm: MartLlmConfig,
+    pub venice: VeniceConfig,
+    pub bf16: Bf16Config,
+    pub openkodo: OpenKodoConfig,
     pub fireworks: FireworksConfig,
     pub mistral: MistralConfig,
     /// Generic macOS Keychain source for vendor API keys: vendor slug (or
@@ -457,14 +460,20 @@ impl CredentialProbes<'static> {
     }
 }
 
+fn normalized_default_label(raw: &str) -> Option<String> {
+    let label = crate::display::sanitize_untrusted_line(raw);
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
 impl AnthropicConfig {
     /// `default_label` as a single trimmed line, or `None` when unset or blank.
     /// Display only. Validation rejects control characters on load, so the
     /// line collapse here is a second guard for values built in code.
     pub fn resolved_default_label(&self) -> Option<String> {
-        let label = crate::display::sanitize_untrusted_line(self.default_label.as_deref()?);
-        let label = label.trim();
-        (!label.is_empty()).then(|| label.to_string())
+        self.default_label
+            .as_deref()
+            .and_then(normalized_default_label)
     }
 
     /// Every extra account: the explicit `[[anthropic.accounts]]` entries plus
@@ -745,6 +754,18 @@ pub fn add_anthropic_account_to_doc(
     let anthropic = anthropic
         .as_table_mut()
         .ok_or_else(|| AppError::Other("[anthropic] in config.toml is not a table".into()))?;
+
+    if anthropic
+        .get("default_label")
+        .and_then(Item::as_str)
+        .and_then(normalized_default_label)
+        .as_deref()
+        == Some(label)
+    {
+        return Err(AppError::Other(format!(
+            "anthropic account {label:?} is already used as [anthropic] default_label"
+        )));
+    }
 
     let accounts = anthropic
         .entry("accounts")
@@ -1462,8 +1483,8 @@ impl Default for OpenAiConfig {
 #[serde(default)]
 pub struct CopilotConfig {
     pub enabled: bool,
-    /// Path to the official GitHub CLI. Unset looks `gh` up on `PATH`, which
-    /// is how `gh` is normally installed; set it to pin the executable.
+    /// Path to the official GitHub CLI. Unset tries `PATH`, then standard
+    /// Homebrew locations on macOS. Set it to pin one executable.
     pub gh_binary: Option<PathBuf>,
     /// Extra Copilot accounts beyond whichever one `gh` has active, each
     /// selected with `--account <label>` (issue #378). Empty by default, so an
@@ -2256,6 +2277,63 @@ impl Default for MartLlmConfig {
     }
 }
 
+/// Venice's balances exposed by the inference-key rate-limits endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VeniceConfig {
+    pub enabled: bool,
+    pub api_key_env: String,
+    pub api_key: Option<String>,
+}
+
+impl Default for VeniceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: VendorId::Venice.api_key_env().into(),
+            api_key: None,
+        }
+    }
+}
+
+/// BF16 prepaid balance, tier, and concurrency (`GET /v1/me`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Bf16Config {
+    pub enabled: bool,
+    pub api_key_env: String,
+    pub api_key: Option<String>,
+}
+
+impl Default for Bf16Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: VendorId::Bf16.api_key_env().into(),
+            api_key: None,
+        }
+    }
+}
+
+/// OpenKodo's documented plan-usage endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OpenKodoConfig {
+    pub enabled: bool,
+    pub api_key_env: String,
+    pub api_key: Option<String>,
+}
+
+impl Default for OpenKodoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: VendorId::OpenKodo.api_key_env().into(),
+            api_key: None,
+        }
+    }
+}
+
 /// Fireworks' account billing-summary endpoint.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -2447,7 +2525,7 @@ impl Default for SuperGrokConfig {
 /// Connect-RPC dashboard call. Distinct from `[grok]` (Management API prepaid
 /// dollars) and `[supergrok]` (Grok Build subscription). No API key: the
 /// credential is the app's own session in `sand-secrets.json` (read-only).
-/// Linux and macOS; Windows fails closed at fetch time.
+/// Supported on Linux, macOS and Windows.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GrokbotConfig {
@@ -2456,16 +2534,18 @@ pub struct GrokbotConfig {
     pub enabled: bool,
     /// Override for the app's credential file (default
     /// `~/.config/Grok Bot/sand-secrets.json` on Linux,
-    /// `~/Library/Application Support/Grok Bot/sand-secrets.json` on macOS),
-    /// mirroring `[cursor] db_path` and `[kimi] credentials_path`.
+    /// `~/Library/Application Support/Grok Bot/sand-secrets.json` on macOS,
+    /// `%APPDATA%\Grok Bot\sand-secrets.json` on Windows). On Windows,
+    /// `Local State` must be in the same directory.
     pub secrets_path: Option<PathBuf>,
 }
 
-fn default_grok_binary() -> PathBuf {
+pub(crate) fn default_grok_binary() -> PathBuf {
     let executable = if cfg!(windows) { "grok.exe" } else { "grok" };
     let grok_home = std::env::var_os("GROK_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| crate::cache::home_dir().ok().map(|home| home.join(".grok")));
     grok_home
         .map(|home| home.join("bin").join(executable))
@@ -2497,6 +2577,13 @@ pub struct AntigravityConfig {
     /// managed separately: a signed-out IDE language server answers 401/403,
     /// which outranks and masks a working `agy` session (#405).
     pub ide_language_server: bool,
+    /// Fall back to Google's Cloud Code API using the saved OAuth session
+    /// (default false). Disabled by default so ai-usagebar only uses
+    /// local/official sources (status line, loopback `language_server` RPC,
+    /// and the `agy` quota command), never sending direct requests to
+    /// `cloudcode-pa.googleapis.com` or refreshing Google OAuth tokens unless
+    /// explicitly opted in.
+    pub oauth_fallback: bool,
 }
 
 impl Default for AntigravityConfig {
@@ -2507,6 +2594,7 @@ impl Default for AntigravityConfig {
             oauth_client_id: None,
             oauth_client_secret: None,
             ide_language_server: true,
+            oauth_fallback: false,
         }
     }
 }
@@ -2720,6 +2808,95 @@ pub struct CustomTextSpec {
     pub value: String,
     /// Three-letter uppercase currency code used to format numeric values as money.
     pub currency: Option<String>,
+}
+
+/// The optional `scale` of every `[[custom]]` row, keyed by provider `id`.
+///
+/// `scale` is written on the row in `config.toml`, but it is not a field of
+/// [`CustomMetricSpec`] or [`CustomTextSpec`]: the app reads it alongside those
+/// public types without changing their struct literals or `Eq` impls.
+#[derive(Clone, Default)]
+pub(crate) struct CustomScales {
+    by_provider: BTreeMap<String, CustomRowScales>,
+}
+
+/// The `scale` factors of one provider's rows, keyed by row label (labels are
+/// unique within `metrics` and within `texts`). Empty when no row sets one.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct CustomRowScales {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    metrics: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    texts: BTreeMap<String, f64>,
+}
+
+static NO_SCALES: CustomRowScales = CustomRowScales {
+    metrics: BTreeMap::new(),
+    texts: BTreeMap::new(),
+};
+
+impl CustomScales {
+    fn from_fields(custom: Vec<CustomRuntimeFields>) -> Result<Self> {
+        fn scaled(
+            section: &str,
+            kind: &str,
+            rows: Vec<CustomRuntimeRow>,
+        ) -> Result<BTreeMap<String, f64>> {
+            rows.into_iter()
+                .filter_map(|row| Some((row.label, row.scale?)))
+                .map(|(label, scale)| {
+                    validate_scale(section, &format!("{kind} {label:?}"), scale)?;
+                    Ok((label, scale))
+                })
+                .collect()
+        }
+
+        let mut by_provider = BTreeMap::new();
+        for provider in custom {
+            let section = format!("[[custom]] id = {:?}", provider.id);
+            let rows = CustomRowScales {
+                metrics: scaled(&section, "metric", provider.metrics)?,
+                texts: scaled(&section, "text", provider.texts)?,
+            };
+            if !rows.is_empty() {
+                by_provider.insert(provider.id, rows);
+            }
+        }
+        Ok(Self { by_provider })
+    }
+
+    /// The scales of the provider with this `id`; empty when it has none.
+    pub(crate) fn for_provider(&self, id: &str) -> &CustomRowScales {
+        self.by_provider.get(id).unwrap_or(&NO_SCALES)
+    }
+
+    /// Sets the `scale` of the metric labelled `label` on provider `id`.
+    #[cfg(test)]
+    pub(crate) fn set_metric(&mut self, id: &str, label: &str, scale: f64) {
+        let rows = self.by_provider.entry(id.to_string()).or_default();
+        rows.metrics.insert(label.to_string(), scale);
+    }
+
+    /// Sets the `scale` of the text row labelled `label` on provider `id`.
+    #[cfg(test)]
+    pub(crate) fn set_text(&mut self, id: &str, label: &str, scale: f64) {
+        let rows = self.by_provider.entry(id.to_string()).or_default();
+        rows.texts.insert(label.to_string(), scale);
+    }
+}
+
+impl CustomRowScales {
+    pub(crate) fn metric(&self, label: &str) -> Option<f64> {
+        self.metrics.get(label).copied()
+    }
+
+    pub(crate) fn text(&self, label: &str) -> Option<f64> {
+        self.texts.get(label).copied()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.metrics.is_empty() && self.texts.is_empty()
+    }
 }
 
 impl CustomProviderConfig {
@@ -2980,6 +3157,15 @@ fn validate_currency(section: &str, context: &str, currency: &str) -> Result<()>
     Ok(())
 }
 
+fn validate_scale(section: &str, context: &str, scale: f64) -> Result<()> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(AppError::Other(format!(
+            "{section}: {context} scale must be a positive, finite number, got {scale}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_header_name(section: &str, field: &str, name: &str) -> Result<()> {
     if name.is_empty() || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
         return Err(AppError::Other(format!(
@@ -3054,9 +3240,68 @@ pub(crate) fn is_valid_env_var_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-impl Config {
-    /// Load from `~/.config/ai-usagebar/config.toml`. Returns defaults if the
-    /// file doesn't exist; errors only on actual parse failures.
+/// Application settings loaded together with the library's public config.
+/// File-only preferences can evolve without changing existing struct literals.
+#[derive(Clone, Default)]
+pub struct RuntimeConfig {
+    config: Config,
+    pub(crate) preferences: RuntimePreferences,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RuntimePreferences {
+    pub(crate) deepseek_currency: Option<crate::deepseek::types::CurrencyPreference>,
+    pub(crate) custom_scales: CustomScales,
+}
+
+impl std::ops::Deref for RuntimeConfig {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        &self.config
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RuntimeConfigFields {
+    deepseek: DeepseekRuntimeFields,
+    custom: Vec<CustomRuntimeFields>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeepseekRuntimeFields {
+    currency: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CustomRuntimeFields {
+    id: String,
+    metrics: Vec<CustomRuntimeRow>,
+    texts: Vec<CustomRuntimeRow>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CustomRuntimeRow {
+    label: String,
+    scale: Option<f64>,
+}
+
+fn parse_config_toml<T: serde::de::DeserializeOwned>(input: &str) -> Result<T> {
+    toml::from_str(input).map_err(|mut error| {
+        let span = error.span();
+        // Retain the field path and position without quoting source lines.
+        error.set_input(None);
+        let summary = toml_error_summary(input, span, &error.to_string());
+        AppError::Other(format!("config.toml: {summary}"))
+    })
+}
+
+impl RuntimeConfig {
+    /// Load the resolved config file or use defaults when it is absent.
     pub fn load() -> Result<Self> {
         let Some(path) = resolved_path() else {
             return Ok(Self::default());
@@ -3064,22 +3309,24 @@ impl Config {
         Self::load_from(&path)
     }
 
-    pub fn load_from(path: &std::path::Path) -> Result<Self> {
+    /// Read the public config and application preferences from one file snapshot.
+    pub fn load_from(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(s) => {
-                let mut config: Self = toml::from_str(&s).map_err(|mut e| {
-                    let span = e.span();
-                    // Without its input the error's `Display` drops the quoted
-                    // line but keeps the key path, `in deepseek.headline`.
-                    e.set_input(None);
-                    let summary = toml_error_summary(&s, span, &e.to_string());
-                    AppError::Other(format!("config.toml: {summary}"))
-                })?;
+                let mut config: Config = parse_config_toml(&s)?;
+                let fields: RuntimeConfigFields = parse_config_toml(&s)?;
+                let deepseek_currency = fields
+                    .deepseek
+                    .currency
+                    .as_deref()
+                    .map(crate::deepseek::types::CurrencyPreference::from_config_value)
+                    .transpose()?;
                 // `~` is shell syntax, not path syntax: `PathBuf` keeps it
                 // literally, so a documented `credentials_path = "~/..."`
                 // silently pointed at a directory named `~`.
                 config.expand_paths();
                 config.validate()?;
+                let custom_scales = CustomScales::from_fields(fields.custom)?;
                 #[cfg(unix)]
                 config.protect_inline_secrets(path)?;
                 // A custom provider's token variable is as secret as any
@@ -3087,11 +3334,28 @@ impl Config {
                 // not inherit it. Nor a named account's, or a renamed one.
                 crate::vendor::register_secret_env_vars(&config.custom_secret_env_vars());
                 crate::vendor::register_secret_env_vars(&config.provider_secret_env_vars());
-                Ok(config)
+                Ok(Self {
+                    config,
+                    preferences: RuntimePreferences {
+                        deepseek_currency,
+                        custom_scales,
+                    },
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(AppError::io_at(path, e)),
         }
+    }
+}
+
+impl Config {
+    /// Load the resolved config file or use defaults when it is absent.
+    pub fn load() -> Result<Self> {
+        RuntimeConfig::load().map(|loaded| loaded.config)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        RuntimeConfig::load_from(path).map(|loaded| loaded.config)
     }
 
     fn expand_paths(&mut self) {
@@ -3169,6 +3433,9 @@ impl Config {
             self.deeprelay.api_key.as_deref(),
             self.explabs.api_key.as_deref(),
             self.martllm.api_key.as_deref(),
+            self.venice.api_key.as_deref(),
+            self.bf16.api_key.as_deref(),
+            self.openkodo.api_key.as_deref(),
             self.fireworks.api_key.as_deref(),
             self.mistral.api_key.as_deref(),
         ]
@@ -3280,6 +3547,9 @@ impl Config {
             VendorId::DeepRelay => self.deeprelay.enabled,
             VendorId::ExperientialLabs => self.explabs.enabled,
             VendorId::MartLlm => self.martllm.enabled,
+            VendorId::Venice => self.venice.enabled,
+            VendorId::Bf16 => self.bf16.enabled,
+            VendorId::OpenKodo => self.openkodo.enabled,
             VendorId::Fireworks => self.fireworks.enabled,
             VendorId::Mistral => self.mistral.enabled,
         }
@@ -3312,6 +3582,9 @@ impl Config {
             VendorId::DeepRelay => &self.deeprelay.api_key_env,
             VendorId::ExperientialLabs => &self.explabs.api_key_env,
             VendorId::MartLlm => &self.martllm.api_key_env,
+            VendorId::Venice => &self.venice.api_key_env,
+            VendorId::Bf16 => &self.bf16.api_key_env,
+            VendorId::OpenKodo => &self.openkodo.api_key_env,
             VendorId::Fireworks => &self.fireworks.api_key_env,
             VendorId::Mistral => &self.mistral.api_key_env,
             VendorId::Cline => &self.cline.api_key_env,
@@ -3358,6 +3631,9 @@ impl Config {
             VendorId::DeepRelay => self.deeprelay.api_key.as_deref(),
             VendorId::ExperientialLabs => self.explabs.api_key.as_deref(),
             VendorId::MartLlm => self.martllm.api_key.as_deref(),
+            VendorId::Venice => self.venice.api_key.as_deref(),
+            VendorId::Bf16 => self.bf16.api_key.as_deref(),
+            VendorId::OpenKodo => self.openkodo.api_key.as_deref(),
             VendorId::Fireworks => self.fireworks.api_key.as_deref(),
             VendorId::Mistral => self.mistral.api_key.as_deref(),
             VendorId::Cline => self.cline.api_key.as_deref(),
@@ -3401,7 +3677,7 @@ impl Config {
     /// [`Config::resolve_account_api_key_for`] — the shared chain the
     /// `[keychain]` table serves both the account-array vendors and the
     /// single-key vendors the widget and TUI route the same way.
-    pub const KEYCHAIN_VENDORS: [VendorId; 18] = [
+    pub const KEYCHAIN_VENDORS: [VendorId; 21] = [
         VendorId::AnthropicApi,
         VendorId::Zai,
         VendorId::Openrouter,
@@ -3418,6 +3694,9 @@ impl Config {
         VendorId::DeepRelay,
         VendorId::ExperientialLabs,
         VendorId::MartLlm,
+        VendorId::Venice,
+        VendorId::Bf16,
+        VendorId::OpenKodo,
         VendorId::Fireworks,
         VendorId::Mistral,
     ];
@@ -3487,21 +3766,28 @@ impl Config {
         label: Option<&str>,
         keychain: Option<&KeychainLookup>,
     ) -> Result<String> {
-        // The missing-key error predates `display_name()`; Z.AI's always said
-        // "Zai", and its section is derived from this spelling.
+        // The missing-key error predates `display_name()`; keep the historic
+        // labels for Z.AI and Anthropic API while taking the TOML section
+        // directly from `config_section()`.
         let name = match id {
             VendorId::Zai => "Zai",
-            // Its section is derived from this spelling (`[anthropic_api]`).
             VendorId::AnthropicApi => "Anthropic_API",
             other => other.display_name(),
         };
+        let slug = id.config_section();
         let Some(label) = label else {
-            return resolve_api_key(name, self.api_key_env_for(id), self.inline_api_key(id))
+            return resolve_api_key_in_section(
+                name,
+                &format!("[{slug}]"),
+                self.api_key_env_for(id),
+                self.inline_api_key(id),
+            )
+            .or_else(|error| {
                 // Env and inline both missed: the `[keychain]` table's entry
                 // for this vendor's default account is the last source.
-                .or_else(|error| self.keychain_api_key(id.config_section(), keychain, error));
+                self.keychain_api_key(slug, keychain, error)
+            });
         };
-        let slug = id.config_section();
         let account = api_key_account(slug, self.api_key_accounts(id).unwrap_or(&[]), label)?;
         // Names the account and its array section; never a configured value.
         resolve_api_key_in_section(
@@ -4369,6 +4655,26 @@ ide_language_server = false
     }
 
     #[test]
+    fn antigravity_oauth_fallback_defaults_to_disabled() {
+        assert!(!Config::default().antigravity.oauth_fallback);
+        let bare: Config = toml::from_str(
+            "[antigravity]
+enabled = true
+",
+        )
+        .unwrap();
+        assert!(!bare.antigravity.oauth_fallback);
+        let opted_in: Config = toml::from_str(
+            "[antigravity]
+enabled = true
+oauth_fallback = true
+",
+        )
+        .unwrap();
+        assert!(opted_in.antigravity.oauth_fallback);
+    }
+
+    #[test]
     fn antigravity_agy_binary_is_optional_and_tilde_expanded() {
         assert!(Config::default().antigravity.agy_binary.is_none());
         let file = write_toml(
@@ -4671,6 +4977,53 @@ enabled = false
         let file = write_toml("[deepseek]\nheadline = \"dollars\"\n");
         let error = Config::load_from(file.path()).unwrap_err().to_string();
         assert!(error.contains("headline"), "{error}");
+    }
+
+    #[test]
+    fn deepseek_currency_survives_loading_and_unrelated_settings_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        use crate::deepseek::types::CurrencyPreference::{Cny, Usd};
+        for (currency, expected) in [("USD", Usd), ("cny", Cny), (" CnY ", Cny)] {
+            let section = format!(
+                "[deepseek]\ncurrency = {currency:?} # balance units\ndisplay_limit = 200\n"
+            );
+            std::fs::write(&path, &section).unwrap();
+            let loaded = RuntimeConfig::load_from(&path).unwrap();
+            assert_eq!(loaded.preferences.deepseek_currency, Some(expected));
+
+            set_tray_value(&path, "refresh_minutes", Some(10.into())).unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&section));
+            let reloaded = RuntimeConfig::load_from(&path).unwrap();
+            assert_eq!(reloaded.preferences.deepseek_currency, Some(expected));
+            assert_eq!(reloaded.deepseek.display_limit, Some(200.0));
+            assert_eq!(reloaded.tray.refresh_minutes(), 10);
+        }
+    }
+
+    #[test]
+    fn deepseek_currency_rejects_unsupported_config_values() {
+        for currency in ["", " ", "EUR", "auto", "CNYY"] {
+            let file = write_toml(&format!("[deepseek]\ncurrency = {currency:?}\n"));
+            let error = Config::load_from(file.path()).unwrap_err().to_string();
+            assert!(error.contains("[deepseek] currency"), "{error}");
+        }
+    }
+
+    #[test]
+    fn deepseek_currency_rejects_non_string_without_quoting_the_config() {
+        let file = write_toml("[deepseek]\napi_key = 'test-only-inline-value'\ncurrency = 42\n");
+        let error = Config::load_from(file.path()).unwrap_err().to_string();
+        assert!(error.contains("deepseek.currency"), "{error}");
+        assert!(!error.contains("test-only-inline-value"), "{error}");
+    }
+
+    #[test]
+    fn deepseek_without_currency_has_no_explicit_preference() {
+        let file = write_toml("[deepseek]\nenabled = true\n");
+        let loaded = RuntimeConfig::load_from(file.path()).unwrap();
+        assert_eq!(loaded.preferences.deepseek_currency, None);
+        assert!(loaded.deepseek.enabled);
     }
 
     /// `[openrouter]` has no tank at all. The API reports credits purchased, so
@@ -4983,6 +5336,65 @@ enabled = false
         );
         let invalid = write_toml("[fireworks]\naccount_id = 'not/a-segment'\n");
         assert!(Config::load_from(invalid.path()).is_err());
+    }
+
+    #[test]
+    fn venice_is_opt_in_and_resolves_its_inline_key() {
+        let vendor = VendorId::Venice;
+        assert!(!Config::default().is_enabled(vendor));
+        assert!(!vendor.auto_detectable());
+        assert_eq!(Config::default().api_key_env_for(vendor), "VENICE_API_KEY");
+        let config: Config = toml::from_str(
+            "[venice]\nenabled = true\napi_key_env = \"\"\napi_key = \"example-key\"",
+        )
+        .unwrap();
+        assert!(config.is_enabled(vendor));
+        assert_eq!(
+            config.resolve_account_api_key_for(vendor, None).unwrap(),
+            "example-key"
+        );
+        #[cfg(unix)]
+        assert!(config.has_inline_secrets());
+    }
+
+    #[test]
+    fn bf16_is_opt_in_and_resolves_its_inline_key() {
+        let vendor = VendorId::Bf16;
+        assert!(!Config::default().is_enabled(vendor));
+        assert!(!vendor.auto_detectable());
+        assert_eq!(Config::default().api_key_env_for(vendor), "BF16_API_KEY");
+        let config: Config =
+            toml::from_str("[bf16]\nenabled = true\napi_key_env = \"\"\napi_key = \"example-key\"")
+                .unwrap();
+        assert!(config.is_enabled(vendor));
+        assert_eq!(
+            config.resolve_account_api_key_for(vendor, None).unwrap(),
+            "example-key"
+        );
+        #[cfg(unix)]
+        assert!(config.has_inline_secrets());
+    }
+
+    #[test]
+    fn openkodo_is_opt_in_and_resolves_its_inline_key() {
+        let vendor = VendorId::OpenKodo;
+        assert!(!Config::default().is_enabled(vendor));
+        assert!(!vendor.auto_detectable());
+        assert_eq!(
+            Config::default().api_key_env_for(vendor),
+            "OPENKODO_API_KEY"
+        );
+        let config: Config = toml::from_str(
+            "[openkodo]\nenabled = true\napi_key_env = \"\"\napi_key = \"example-key\"",
+        )
+        .unwrap();
+        assert!(config.is_enabled(vendor));
+        assert_eq!(
+            config.resolve_account_api_key_for(vendor, None).unwrap(),
+            "example-key"
+        );
+        #[cfg(unix)]
+        assert!(config.has_inline_secrets());
     }
 
     #[test]
@@ -5964,6 +6376,32 @@ api_key = "sk-ant-admin01-side"
                 .unwrap_err()
                 .to_string()
         );
+    }
+
+    #[test]
+    fn missing_key_errors_name_each_vendors_config_section() {
+        let mut config = Config::default();
+        config.explabs.api_key_env.clear();
+        config.ollama.api_key_env.clear();
+        config.anthropic_api.api_key_env.clear();
+        for (vendor, section) in [
+            (VendorId::ExperientialLabs, "[explabs]"),
+            (VendorId::Ollama, "[ollama]"),
+            (VendorId::AnthropicApi, "[anthropic_api]"),
+        ] {
+            let err = config
+                .resolve_account_api_key_for_with(vendor, None, None)
+                .unwrap_err()
+                .to_string();
+            let expected = format!("under {section} in ");
+            assert!(err.contains(&expected), "{vendor:?}: {err}");
+        }
+        let err = config
+            .resolve_account_api_key_for_with(VendorId::AnthropicApi, None, None)
+            .unwrap_err()
+            .to_string();
+        let prefix = "credentials error: Anthropic_API: ";
+        assert!(err.starts_with(prefix), "{err}");
     }
 
     #[test]
@@ -7499,6 +7937,109 @@ url = "https://example.test/u"
         let config = Config::load_from(write_toml(&toml).path()).unwrap();
         assert_eq!(config.custom[0].metrics[0].currency.as_deref(), Some("USD"));
         assert_eq!(config.custom[0].texts[0].currency.as_deref(), Some("EUR"));
+    }
+
+    #[test]
+    fn custom_metric_and_text_parse_scale() {
+        // A TOML integer is as good as a float here.
+        let toml = custom_with("window_secs = 3600\n", "window_secs = 3600\nscale = 100\n")
+            .replace("value = \"/tier\"\n", "value = \"/tier\"\nscale = 0.01\n");
+        let config = RuntimeConfig::load_from(write_toml(&toml).path()).unwrap();
+        let custom = &config.custom[0];
+        let scales = config.preferences.custom_scales.for_provider(&custom.id);
+        assert_eq!(scales.metric(&custom.metrics[0].label), Some(100.0));
+        assert_eq!(scales.text(&custom.texts[0].label), Some(0.01));
+        // The rows themselves keep their 1.x shape and know nothing of it.
+        assert_eq!(
+            Config::load_from(write_toml(CUSTOM_BLOCK).path())
+                .unwrap()
+                .custom,
+            config.custom
+        );
+    }
+
+    #[test]
+    fn custom_row_types_keep_their_1x_shape_and_eq() {
+        // `scale` lives in `CustomScales` so these stay buildable with an
+        // exhaustive struct literal and keep `Eq`. A new field fails here.
+        fn assert_eq_impl<T: Eq>() {}
+        assert_eq_impl::<CustomProviderConfig>();
+        assert_eq_impl::<CustomMetricSpec>();
+        assert_eq_impl::<CustomTextSpec>();
+        let _ = CustomMetricSpec {
+            label: String::new(),
+            used: None,
+            limit: None,
+            percent: None,
+            resets_at: None,
+            window_secs: None,
+            currency: None,
+        };
+        let _ = CustomTextSpec {
+            label: String::new(),
+            value: String::new(),
+            currency: None,
+        };
+    }
+
+    #[test]
+    fn custom_scales_are_empty_without_a_scale_key() {
+        let config = RuntimeConfig::load_from(write_toml(CUSTOM_BLOCK).path()).unwrap();
+        assert!(
+            config
+                .preferences
+                .custom_scales
+                .for_provider(&config.custom[0].id)
+                .is_empty()
+        );
+        assert!(config.preferences.custom_scales.by_provider.is_empty());
+    }
+
+    #[test]
+    fn unrelated_settings_edits_keep_custom_scale_and_its_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = custom_with(
+            "window_secs = 3600\n",
+            "window_secs = 3600\nscale = 0.01 # API sends cents\n",
+        );
+        std::fs::write(&path, source).unwrap();
+        set_tray_value(&path, "refresh_minutes", Some(10.into())).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("scale = 0.01 # API sends cents")
+        );
+        let loaded = RuntimeConfig::load_from(&path).unwrap();
+        let rows = loaded.preferences.custom_scales.for_provider("mytool");
+        assert_eq!(rows.metric("Requests"), Some(0.01));
+        assert_eq!(loaded.tray.refresh_minutes(), 10);
+    }
+
+    #[test]
+    fn a_scale_that_is_not_a_number_is_a_located_parse_error() {
+        let toml = custom_with(
+            "window_secs = 3600\n",
+            "window_secs = 3600\nscale = \"x\"\n",
+        );
+        let msg = custom_error(&toml);
+        assert!(msg.starts_with("config.toml: line "), "{msg}");
+    }
+
+    #[test]
+    fn custom_rejects_a_scale_that_is_not_positive_and_finite() {
+        for scale in ["0", "-1.5", "inf", "nan"] {
+            let metric = custom_with(
+                "window_secs = 3600\n",
+                &format!("window_secs = 3600\nscale = {scale}\n"),
+            );
+            assert_custom_rejected(&metric, "metric \"Requests\" scale must be");
+            let text = custom_with(
+                "value = \"/tier\"\n",
+                &format!("value = \"/tier\"\nscale = {scale}\n"),
+            );
+            assert_custom_rejected(&text, "text \"Tier\" scale must be");
+        }
     }
 
     #[test]

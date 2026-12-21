@@ -25,10 +25,10 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui_bubbletea_theme::BubbleTheme;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, value};
@@ -149,6 +149,30 @@ pub const KEY_VENDORS: &[KeyVendor] = &[
         id: VendorId::MartLlm,
         label: "MartLLM",
         section: VendorId::MartLlm.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "",
+    },
+    KeyVendor {
+        id: VendorId::Venice,
+        label: "Venice",
+        section: VendorId::Venice.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "inference key; admin access not needed",
+    },
+    KeyVendor {
+        id: VendorId::Bf16,
+        label: "BF16",
+        section: VendorId::Bf16.config_section(),
+        config_key: "api_key",
+        secret_label: "API key",
+        note: "",
+    },
+    KeyVendor {
+        id: VendorId::OpenKodo,
+        label: "OpenKodo",
+        section: VendorId::OpenKodo.config_section(),
         config_key: "api_key",
         secret_label: "API key",
         note: "",
@@ -435,6 +459,10 @@ pub struct SettingsState {
     /// cannot actually be used by the widget or TUI.
     pub primary_choices: Vec<VendorId>,
     pub primary: VendorId,
+    /// Whether `primary` is an active enabled provider or an explicit choice
+    /// made in this session (`false` when zero built-in providers are enabled
+    /// and no choice has been picked yet, #796).
+    pub primary_selected: bool,
     /// One input per [`KEY_VENDORS`] entry, same order.
     pub keys: Vec<KeyInput>,
     /// One on/off switch per known vendor ([`VendorId::all()` order), so any
@@ -459,6 +487,11 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    pub fn select_primary(&mut self, vendor: VendorId) {
+        self.primary = vendor;
+        self.primary_selected = true;
+    }
+
     pub fn from_config(cfg: &Config) -> Self {
         Self::from_config_with(cfg, |name| {
             std::env::var_os(name).is_some_and(|v| !v.is_empty())
@@ -498,7 +531,8 @@ impl SettingsState {
             .iter()
             .map(|kv| KeyInput::from_config(cfg.inline_api_key(kv.id)))
             .collect();
-        let mut primary_choices = cfg.enabled_vendors();
+        let enabled = cfg.enabled_vendors();
+        let mut primary_choices = enabled.clone();
         // Copilot credentials belong to GitHub CLI, so a login cannot write a
         // local key that would also opt it in. Offer it explicitly instead:
         // selecting it persists both the primary and `enabled = true`.
@@ -524,20 +558,22 @@ impl SettingsState {
         }
         // A configured but disabled primary is ineffective. Display the first
         // enabled vendor instead; when none are enabled retain the historical
-        // Anthropic fallback in memory without inventing a persisted primary.
-        // Copilot and the key vendors above are offered while disabled, but
-        // only as an explicit pick: shown as the current primary, an untouched
-        // save would write their `enabled = true` back.
-        let primary = cfg
+        // Anthropic fallback in memory without marking any primary selected,
+        // so an unrelated save never writes `[ui] primary` or opts into Copilot
+        // (#796). Copilot and the key vendors above are offered while disabled,
+        // but only as an explicit pick.
+        let active_primary = cfg
             .ui
             .primary
-            .filter(|vendor| primary_choices.contains(vendor) && cfg.is_enabled(*vendor))
-            .or_else(|| primary_choices.first().copied())
-            .unwrap_or_else(|| cfg.ui.primary.unwrap_or(VendorId::Anthropic));
+            .filter(|vendor| enabled.contains(vendor))
+            .or_else(|| enabled.first().copied());
+        let primary_selected = active_primary.is_some();
+        let primary = active_primary.unwrap_or(VendorId::Anthropic);
         Self {
             focus: Focus::Primary,
             primary_choices,
             primary,
+            primary_selected,
             keys,
             vendors: VendorId::all()
                 .iter()
@@ -602,6 +638,31 @@ fn saved_status() -> String {
         crate::config::config_path_hint(),
         PERMS_NOTE
     )
+}
+
+/// Insert a complete terminal paste only into the focused credential field.
+/// Reject invalid input atomically, without executing any pasted control keys.
+pub fn handle_paste(state: &mut SettingsState, text: &str) {
+    const REJECTED: &str = "paste rejected: use a single-line key of at most 16 KiB";
+    if state.picker.is_some() || text.is_empty() {
+        return;
+    }
+    let Some(input) = state.focused_key_mut() else {
+        return;
+    };
+    if text.chars().any(char::is_control)
+        || text.len() > MAX_API_KEY_BYTES.saturating_sub(input.buf.len())
+    {
+        state.status = REJECTED.into();
+        return;
+    }
+    let byte_idx = input.char_to_byte(input.cursor);
+    input.buf.insert_str(byte_idx, text);
+    input.cursor += text.chars().count();
+    input.dirty = true;
+    if state.status == REJECTED {
+        state.status.clear();
+    }
 }
 
 /// Key map. Returns the action to perform after the keypress.
@@ -706,8 +767,9 @@ fn handle_picker_key(state: &mut SettingsState, code: KeyCode) -> Action {
         KeyCode::Up => picker.cursor = (picker.cursor + count - 1) % count,
         KeyCode::Down => picker.cursor = (picker.cursor + 1) % count,
         KeyCode::Enter | KeyCode::Char(' ') => {
-            state.primary = state.primary_choices[picker.cursor];
+            let picked = state.primary_choices[picker.cursor];
             state.picker = None;
+            state.select_primary(picked);
         }
         KeyCode::Esc => state.picker = None,
         _ => {}
@@ -716,17 +778,26 @@ fn handle_picker_key(state: &mut SettingsState, code: KeyCode) -> Action {
 }
 
 fn handle_primary(state: &mut SettingsState, code: KeyCode) {
-    // Left/Right cycles the primary-vendor radio over enabled vendors only.
+    // Left/Right cycles the primary-vendor radio over available choices.
     let choices = &state.primary_choices;
-    let Some(idx) = choices.iter().position(|v| *v == state.primary) else {
+    if choices.is_empty() {
         return;
-    };
+    }
     let step = match code {
         KeyCode::Left => -1,
         KeyCode::Right | KeyCode::Char(' ') => 1,
         _ => return,
     };
-    state.primary = choices[((idx as i32 + step).rem_euclid(choices.len() as i32)) as usize];
+    let next = if state.primary_selected
+        && let Some(idx) = choices.iter().position(|v| *v == state.primary)
+    {
+        choices[((idx as i32 + step).rem_euclid(choices.len() as i32)) as usize]
+    } else if step > 0 {
+        choices[0]
+    } else {
+        choices[choices.len() - 1]
+    };
+    state.select_primary(next);
 }
 
 fn handle_input(input: &mut KeyInput, code: KeyCode) {
@@ -827,7 +898,7 @@ pub fn save_to_path(state: &SettingsState, path: &Path) -> Result<()> {
         // otherwise a user could pick a vendor in the overlay and the fetch
         // would still fail because `enabled = false`. Every other choice remains
         // enabled-only, so no failed provider is persisted as primary.
-        if state.primary_choices.contains(&state.primary) {
+        if state.primary_selected && state.primary_choices.contains(&state.primary) {
             set_string(doc, "ui", "primary", state.primary.slug())?;
             if state.primary == VendorId::Copilot
                 || KEY_VENDORS.iter().any(|kv| kv.id == state.primary)
@@ -1434,7 +1505,7 @@ fn snapshot_from_config_with(
     cfg: &Config,
     environment_configured: impl Fn(&str) -> bool,
 ) -> SettingsSnapshot {
-    let state = SettingsState::from_config(cfg);
+    let state = SettingsState::from_config_with(cfg, &environment_configured);
     let primary_choices = state
         .primary_choices
         .iter()
@@ -1471,7 +1542,11 @@ fn snapshot_from_config_with(
         .collect();
     SettingsSnapshot {
         schema_version: SETTINGS_SCHEMA_VERSION,
-        primary: state.primary.slug().to_string(),
+        primary: if state.primary_selected {
+            state.primary.slug().to_string()
+        } else {
+            String::new()
+        },
         primary_choices,
         keys,
         vendors,
@@ -1501,6 +1576,16 @@ fn vendor_from_slug(slug: &str) -> Option<VendorId> {
 }
 
 fn state_from_apply_request(cfg: &Config, raw: &str) -> Result<SettingsState> {
+    state_from_apply_request_with(cfg, raw, |name| {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    })
+}
+
+fn state_from_apply_request_with(
+    cfg: &Config,
+    raw: &str,
+    env_set: impl Fn(&str) -> bool,
+) -> Result<SettingsState> {
     let request: ApplyRequest = serde_json::from_str(raw)?;
     if request.schema_version != SETTINGS_SCHEMA_VERSION {
         return Err(AppError::Other(format!(
@@ -1509,7 +1594,7 @@ fn state_from_apply_request(cfg: &Config, raw: &str) -> Result<SettingsState> {
         )));
     }
 
-    let mut state = SettingsState::from_config(cfg);
+    let mut state = SettingsState::from_config_with(cfg, env_set);
     if let Some(primary) = request.primary {
         let id = vendor_from_slug(&primary)
             .ok_or_else(|| AppError::Other(format!("unknown primary vendor {primary:?}")))?;
@@ -1518,7 +1603,7 @@ fn state_from_apply_request(cfg: &Config, raw: &str) -> Result<SettingsState> {
                 "primary vendor {primary:?} is not enabled"
             )));
         }
-        state.primary = id;
+        state.select_primary(id);
     }
 
     for (id, mutation) in request.keys {
@@ -1557,7 +1642,17 @@ fn state_from_apply_request(cfg: &Config, raw: &str) -> Result<SettingsState> {
 
 #[cfg(test)]
 fn apply_settings_json_to_path(cfg: &Config, raw: &str, path: &Path) -> Result<()> {
-    let state = state_from_apply_request(cfg, raw)?;
+    apply_settings_json_to_path_with(cfg, raw, path, |_| false)
+}
+
+#[cfg(test)]
+fn apply_settings_json_to_path_with(
+    cfg: &Config,
+    raw: &str,
+    path: &Path,
+    env_set: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let state = state_from_apply_request_with(cfg, raw, env_set)?;
     save_to_path(&state, path)
 }
 
@@ -1705,7 +1800,7 @@ pub fn render(
     theme: &Theme,
     hits: &mut Vec<(SettingsRow, Rect)>,
 ) {
-    let modal = centered_rect(74, 88, area);
+    let modal = settings_rect(area);
     f.render_widget(Clear, modal);
 
     let bubble = bubble_theme(theme);
@@ -1713,11 +1808,15 @@ pub fn render(
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    // Body (everything but the pinned hint) + a 1-line hint footer.
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(inner);
+    // Keep feedback and hints in view while editing a field far from Save.
+    // On a very short terminal leave room for at least one body row.
+    let status_height = u16::from(!state.status.is_empty() && inner.height >= 3);
+    let [body, status, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_height),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
 
     // The body long outgrew every terminal once each provider got a row, so
     // the view follows the focus ring. Compute the offset up front: hit rects
@@ -1725,21 +1824,37 @@ pub fn render(
     // scroll offset), or a click selects the control `scroll` rows away from
     // the one the user sees.
     let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), state.accounts.len());
-    let total = layout.rows + usize::from(!state.status.is_empty());
-    let scroll = follow_focus_scroll(focus_line(state), total, chunks[0].height, state.scroll);
+    let total = layout.rows;
+    let scroll = follow_focus_scroll(focus_line(state), total, body.height, state.scroll);
     state.scroll = scroll;
+    let visible = usize::from(body.height);
+    if total > visible && visible > 0 && modal.width >= 2 {
+        let rail = Rect::new(modal.right() - 1, body.y, 1, body.height);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(bubble.border)
+            .thumb_symbol("┃")
+            .thumb_style(bubble.accent);
+        let mut position = ScrollbarState::new(total - visible + 1)
+            .viewport_content_length(visible)
+            .position(usize::from(scroll));
+        f.render_stateful_widget(scrollbar, rail, &mut position);
+    }
 
     // A row's on-screen y is the body top plus its line index minus the scroll
     // offset (each rendered line is exactly one row). Recorded alongside each
     // interactive row so a mouse click maps back to a focus target. Rows
     // scrolled past either edge of the body are not rendered and get no rect.
     let row_at = |line: usize| {
-        let top = chunks[0].y;
-        let bottom = top.saturating_add(chunks[0].height);
+        let top = body.y;
+        let bottom = top.saturating_add(body.height);
         let y = top.saturating_add(line as u16).checked_sub(scroll)?;
         (y >= top && y < bottom).then_some(Rect::new(inner.x, y, inner.width, 1))
     };
 
+    let body_hits_start = hits.len();
     // — Primary vendor + API keys header —
     let mut lines: Vec<Line> = vec![
         section_header("Primary vendor", "shown first on the bar / TUI", &bubble),
@@ -1869,24 +1984,30 @@ pub fn render(
     lines.push(notify_threshold_line(state, &bubble));
     lines.push(Line::from(""));
 
-    // — Save + status —
+    // — Save —
     if let Some(r) = row_at(lines.len()) {
         hits.push((SettingsRow::Focus(Focus::Save), r));
     }
     lines.push(save_line(state.focus == Focus::Save, &bubble));
-    if !state.status.is_empty() {
+    if status.height > 0 {
         let ok = state.status.starts_with("saved");
         let mark = if ok { "  ✓ " } else { "  ✗ " };
         let style = if ok { bubble.accent } else { bubble.selected };
-        lines.push(Line::from(vec![
+        let message = Line::from(vec![
             Span::styled(mark, style.add_modifier(Modifier::BOLD)),
             Span::styled(state.status.clone(), bubble.muted),
-        ]));
+        ]);
+        f.render_widget(Paragraph::new(message), status);
     }
 
     // The view follows the focus ring; `scroll` was computed (and persisted
     // into the state) before the hit rects were recorded.
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), chunks[0]);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    // Some controls start beyond the visible text in a narrow modal.
+    for (_, rect) in &mut hits[body_hits_start..] {
+        *rect = rect.intersection(body);
+    }
+    hits.retain(|(_, rect)| !rect.is_empty());
 
     // Context-aware hint footer.
     /// One hint segment: the key label, its description, and the synthetic key a
@@ -1962,26 +2083,27 @@ pub fn render(
         ],
     };
     let hint = bubble.help_line(segments.iter().map(|(key, desc, _)| (*key, *desc)));
-    f.render_widget(Paragraph::new(hint), chunks[1]);
+    f.render_widget(Paragraph::new(hint), footer);
 
     // Help draws each segment as "key description" joined by " • " (3 cells,
     // same separator the main footer replicates for its click targets), left
     // aligned from the row's first cell. Record the same cells for segments
     // with a click payload, clipped to the visible row width.
-    let right = chunks[1].x.saturating_add(chunks[1].width);
-    let mut x = chunks[1].x;
+    let right = footer.right();
+    let mut x = footer.x;
     for (key, desc, action) in segments {
         let width = (crate::display::text_width(key) as u16)
             .saturating_add(1)
             .saturating_add(crate::display::text_width(desc) as u16);
         if let Some((code, mods)) = action
             && x < right
+            && footer.height > 0
         {
             let visible = width.min(right.saturating_sub(x));
             if visible > 0 {
                 hits.push((
                     SettingsRow::HintKey(*code, *mods),
-                    Rect::new(x, chunks[1].y, visible, 1),
+                    Rect::new(x, footer.y, visible, 1),
                 ));
             }
         }
@@ -1991,7 +2113,7 @@ pub fn render(
     // The primary-vendor picker floats over the body when open, drawn last so
     // it lands on top of everything already rendered.
     if state.picker.is_some() {
-        render_primary_picker(f, state, &bubble, chunks[0], hits);
+        render_primary_picker(f, state, &bubble, body, hits);
     }
 }
 
@@ -2010,17 +2132,22 @@ fn render_primary_picker(
         return;
     }
     let pad = primary_name_pad(state) as usize;
-    let width = u16::try_from(pad + 6).unwrap_or(u16::MAX).min(body.width);
-    if width < 4 {
+    let offset_x = if body.width >= 6 { 2 } else { 0 };
+    let offset_y = if body.height >= 5 { 2 } else { 0 };
+    let width = u16::try_from(pad + 6)
+        .unwrap_or(u16::MAX)
+        .min(body.width - offset_x);
+    let height = u16::try_from(count + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.height - offset_y);
+    if width < 4 || height < 3 {
         return;
     }
-    // Anchor under the radio row (body line 1), capped to the body bottom.
-    let height = (count as u16 + 2)
-        .min(body.bottom().saturating_sub(body.y + 2))
-        .max(3);
+    // Anchor under the radio row when the body has room. On a short body,
+    // overlay that row too so the picker cannot spill through the footer.
     let area = Rect::new(
-        body.x.saturating_add(2),
-        body.y.saturating_add(2),
+        body.x.saturating_add(offset_x),
+        body.y.saturating_add(offset_y),
         width,
         height,
     );
@@ -2044,7 +2171,7 @@ fn render_primary_picker(
     {
         let y = inner.y + u16::try_from(index - picker.scroll as usize).unwrap_or(u16::MAX);
         let cursor = picker.cursor == index;
-        let current = *vendor == state.primary;
+        let current = state.primary_selected && *vendor == state.primary;
         let style = if cursor {
             theme.accent.add_modifier(Modifier::BOLD)
         } else if current {
@@ -2076,17 +2203,27 @@ fn section_header(title: &str, sub: &str, theme: &BubbleTheme) -> Line<'static> 
 /// Display width the primary radio pads its name to: the widest choice, so
 /// the ◀/▶ arrows sit at fixed columns however long the current pick is.
 fn primary_name_pad(state: &SettingsState) -> u16 {
+    let min_pad = if state.primary_selected {
+        1
+    } else {
+        "(none)".len() as u16
+    };
     state
         .primary_choices
         .iter()
         .map(|v| crate::display::text_width(v.display_name()) as u16)
         .max()
         .unwrap_or(1)
+        .max(min_pad)
 }
 
 fn primary_line(state: &SettingsState, theme: &BubbleTheme) -> Line<'static> {
     let focused = state.focus == Focus::Primary;
-    let name = state.primary.display_name().to_string();
+    let name = if state.primary_selected {
+        state.primary.display_name().to_string()
+    } else {
+        "(none)".to_string()
+    };
     if focused {
         let pad = primary_name_pad(state) as usize;
         Line::from(vec![
@@ -2321,10 +2458,10 @@ fn save_line(focused: bool, theme: &BubbleTheme) -> Line<'static> {
     ])
 }
 
-/// Center a rectangle of `percent_x * percent_y` over `r`.
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_h = (r.height * percent_y) / 100;
-    let popup_w = (r.width * percent_x) / 100;
+/// Keep the settings controls usable on small terminals and near each other on wide ones.
+fn settings_rect(r: Rect) -> Rect {
+    let popup_h = (u32::from(r.height) * 88 / 100) as u16;
+    let popup_w = r.width.saturating_sub(2).min(88);
     Rect {
         x: r.x + (r.width - popup_w) / 2,
         y: r.y + (r.height - popup_h) / 2,
@@ -2383,6 +2520,7 @@ mod tests {
             focus: Focus::Primary,
             primary_choices: VendorId::all().to_vec(),
             primary,
+            primary_selected: true,
             keys: KEY_VENDORS.iter().map(|_| KeyInput::default()).collect(),
             vendors: VendorId::all()
                 .iter()
@@ -3482,6 +3620,195 @@ api_key_env = "OPENROUTER_WORK_API_KEY"
     }
 
     #[test]
+    fn paste_inserts_at_unicode_cursor_without_revealing_or_changing_other_fields() {
+        let mut s = blank_state(VendorId::Anthropic);
+        let i = key_index(VendorId::Grok);
+        s.focus = Focus::Key(i);
+        s.keys[i] = KeyInput::from_config(Some("α尾"));
+        s.keys[i].move_left();
+        handle_paste(&mut s, "test-🔑");
+        assert_eq!(s.keys[i].buf, "αtest-🔑尾");
+        assert_eq!(s.keys[i].cursor, 7);
+        assert!(s.keys[i].dirty);
+        assert_eq!(s.keys[i].display(), "•".repeat(8));
+        assert!(
+            s.keys
+                .iter()
+                .enumerate()
+                .all(|(j, key)| j == i || !key.dirty)
+        );
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.status.is_empty());
+
+        // Explicit reveal remains controlled by the existing Ctrl-V binding.
+        handle_key(&mut s, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        handle_paste(&mut s, "z");
+        assert!(s.keys[i].revealed);
+        assert_eq!(s.keys[i].buf, "αtest-🔑z尾");
+    }
+
+    #[test]
+    fn paste_rejects_empty_controls_and_oversized_values_atomically() {
+        let mut s = blank_state(VendorId::Anthropic);
+        s.focus = Focus::Key(0);
+        for text in [
+            "",
+            "test\nkey",
+            "test\r\n",
+            "test\tkey",
+            "test\0key",
+            "\u{1b}q",
+            "\u{7f}",
+            "\u{85}",
+        ] {
+            s.keys[0] = KeyInput::from_config(Some("keep"));
+            s.keys[0].move_left();
+            s.status.clear();
+            handle_paste(&mut s, text);
+            assert_eq!(s.keys[0].buf, "keep");
+            assert_eq!(s.keys[0].cursor, 3);
+            assert!(!s.keys[0].dirty);
+            if text.is_empty() {
+                assert!(s.status.is_empty());
+            } else {
+                assert!(s.status.starts_with("paste rejected:"));
+                assert!(!s.status.contains(text));
+            }
+        }
+
+        s.keys[0] = KeyInput::from_config(Some("é"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 1));
+        assert_eq!(s.keys[0].buf, "é", "the limit counts existing UTF-8 bytes");
+        assert!(!s.keys[0].dirty);
+        assert!(s.status.starts_with("paste rejected:"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 2));
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert!(
+            s.status.is_empty(),
+            "a valid paste clears its rejection feedback"
+        );
+        let cursor = s.keys[0].cursor;
+        handle_paste(&mut s, "x");
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert_eq!(s.keys[0].cursor, cursor);
+
+        s.keys[0] = KeyInput::default();
+        s.status = "save failed: fixture error".into();
+        handle_paste(&mut s, "test-key");
+        assert_eq!(s.status, "save failed: fixture error");
+    }
+
+    #[test]
+    fn paste_is_ignored_outside_key_fields_and_while_picker_is_open() {
+        let mut s = blank_state(VendorId::Anthropic);
+        for focus in [
+            Focus::Primary,
+            Focus::Vendor(0),
+            Focus::Account(0),
+            Focus::NotifyEnabled,
+            Focus::NotifyThreshold,
+            Focus::Save,
+            Focus::Key(usize::MAX),
+        ] {
+            s.focus = focus;
+            handle_paste(&mut s, "sqrc 12");
+        }
+        s.focus = Focus::Key(0);
+        s.picker = Some(PrimaryPicker::default());
+        handle_paste(&mut s, "test-key");
+        assert!(s.picker.is_some());
+        assert!(s.keys.iter().all(|key| key.buf.is_empty() && !key.dirty));
+        assert_eq!(s.primary, VendorId::Anthropic);
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.notify_enabled);
+        assert!(!s.notify_enabled_dirty);
+        assert_eq!(s.notify_threshold.buf, "97");
+        assert!(!s.notify_threshold.dirty);
+        assert!(s.status.is_empty());
+    }
+
+    #[test]
+    fn compact_settings_show_paste_rejection_without_hiding_key_or_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        let mut terminal = Terminal::new(TestBackend::new(85, 18)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered.iter().any(|line| line.contains("paste rejected:")),
+            "the rejection must be visible while editing the key"
+        );
+        assert!(
+            hits.iter()
+                .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0))))
+        );
+        let save_hint = |hits: &[(SettingsRow, Rect)]| {
+            hits.iter()
+                .find_map(|(row, rect)| {
+                    matches!(
+                        row,
+                        SettingsRow::HintKey(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    )
+                    .then_some(*rect)
+                })
+                .expect("the Save hint remains clickable")
+        };
+        let save_rect = save_hint(&hits);
+
+        // Moving deeper into the form keeps both the focused row and the
+        // warning visible. A valid paste removes the warning, not the footer.
+        let last_key = KEY_VENDORS.len() - 1;
+        state.focus = Focus::Key(last_key);
+        for has_warning in [true, false] {
+            if !has_warning {
+                handle_paste(&mut state, "test-key");
+            }
+            hits.clear();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert!(state.scroll > 0);
+            assert_eq!(save_hint(&hits), save_rect);
+            assert!(hits.iter().any(|(row, _)| {
+                matches!(row, SettingsRow::Focus(Focus::Key(i)) if *i == last_key)
+            }));
+            assert_eq!(
+                buffer_text(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("paste rejected:")),
+                has_warning
+            );
+        }
+    }
+
+    #[test]
+    fn status_never_takes_the_only_visible_body_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        for height in [1, 5] {
+            let mut terminal = Terminal::new(TestBackend::new(85, height)).unwrap();
+            let mut hits = Vec::new();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert_eq!(
+                hits.iter()
+                    .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0)))),
+                height > 1
+            );
+        }
+    }
+
+    #[test]
     fn ctrl_v_toggles_reveal_on_focused_key_field() {
         let mut s = blank_state(VendorId::Anthropic);
         let zi = key_index(VendorId::Zai);
@@ -3814,6 +4141,66 @@ enabled = true
     }
 
     #[test]
+    fn no_active_builtin_provider_leaves_primary_unset_and_copilot_disabled() {
+        let (_dir, path) = temp_config(Some(
+            "[anthropic]\nenabled = false\n[openai]\nenabled = false\n\
+             [zai]\nenabled = false\n[openrouter]\nenabled = false\n\
+             [copilot]\nenabled = false\n",
+        ));
+        let cfg = Config::load_from(&path).unwrap();
+
+        // `settings show` reports an empty primary while still offering Copilot
+        // for explicit opt-in.
+        let snapshot_raw = settings_snapshot_json_with(&cfg, |_| false).unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot_raw).unwrap();
+        assert_eq!(snapshot["primary"], "");
+        assert!(
+            snapshot["primary_choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == "copilot")
+        );
+
+        // An unrelated `settings apply` enabling Kimi must not enable Copilot
+        // or invent `[ui] primary`.
+        let patch = serde_json::json!({
+            "schema_version": 1,
+            "vendors": {"kimi": true}
+        });
+        apply_settings_json_to_path(&cfg, &patch.to_string(), &path).unwrap();
+        let saved_raw = std::fs::read_to_string(&path).unwrap();
+        let saved = Config::load_from(&path).unwrap();
+        assert!(saved.is_enabled(VendorId::Kimi));
+        assert!(!saved.is_enabled(VendorId::Copilot));
+        assert_eq!(saved.ui.primary, None, "{saved_raw}");
+
+        // Explicit selection of Copilot when zero built-in providers are
+        // enabled still opts into Copilot and persists `[ui] primary`.
+        let (_dir2, path2) = temp_config(Some(
+            "[anthropic]\nenabled = false\n[openai]\nenabled = false\n\
+             [zai]\nenabled = false\n[openrouter]\nenabled = false\n",
+        ));
+        let cfg2 = Config::load_from(&path2).unwrap();
+        let mut tui_state = SettingsState::from_config_with(&cfg2, |_| false);
+        assert!(!tui_state.primary_selected);
+        tui_state.notify_enabled = !tui_state.notify_enabled;
+        tui_state.notify_enabled_dirty = true;
+        save_to_path(&tui_state, &path2).unwrap();
+        let untouched = Config::load_from(&path2).unwrap();
+        assert!(!untouched.is_enabled(VendorId::Copilot));
+        assert_eq!(untouched.ui.primary, None);
+
+        handle_key(&mut tui_state, KeyCode::Right, KeyModifiers::NONE);
+        assert!(tui_state.primary_selected);
+        assert_eq!(tui_state.primary, VendorId::Copilot);
+        save_to_path(&tui_state, &path2).unwrap();
+        let opted_in = Config::load_from(&path2).unwrap();
+        assert!(opted_in.is_enabled(VendorId::Copilot));
+        assert_eq!(opted_in.ui.primary, Some(VendorId::Copilot));
+    }
+
+    #[test]
     fn native_patch_refuses_an_unknown_provider_slug_without_writing() {
         let (_dir, path) = temp_config(Some("[zai]\nenabled = true\n"));
         let cfg = Config::load_from(&path).unwrap();
@@ -4001,7 +4388,10 @@ enabled = true
         let theme = crate::theme::Theme::default();
         let mut state = blank_state(VendorId::Anthropic);
         state.focus = Focus::Vendor(0);
-        let mut terminal = Terminal::new(TestBackend::new(100, 80)).unwrap();
+        let rows = body_layout(KEY_VENDORS.len(), state.vendors.len(), state.accounts.len()).rows;
+        // The popup uses 88% of the viewport, with space for borders and chrome.
+        let height = u16::try_from(((rows + 4) * 100).div_ceil(88)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
         let mut hits = Vec::new();
         terminal
             .draw(|f| render(f, f.area(), &mut state, &theme, &mut hits))
@@ -4050,6 +4440,35 @@ enabled = true
 
     /// The focused primary radio renders ◀ name ▶: those arrow cells become
     /// click targets that step the vendor radio both ways.
+    #[test]
+    fn narrow_settings_do_not_make_clipped_provider_switches_clickable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Vendor(0);
+        let mut terminal = Terminal::new(TestBackend::new(16, 12)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    &mut state,
+                    &Theme::default(),
+                    &mut hits,
+                )
+            })
+            .unwrap();
+        assert!(hits.iter().any(|(row, rect)| {
+            matches!(row, SettingsRow::Focus(Focus::Vendor(0))) && rect.width > 0
+        }));
+        assert!(
+            !hits
+                .iter()
+                .any(|(row, _)| { matches!(row, SettingsRow::Switch(Focus::Vendor(0), _, _)) })
+        );
+    }
+
     #[test]
     fn render_records_primary_arrow_cells_when_focused() {
         use ratatui::Terminal;

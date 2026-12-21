@@ -55,13 +55,13 @@ async fn fetch_with(auth_path: &Path, url: &str) -> Result<ResetCredits> {
         .await
         .map_err(|e| AppError::Transport(format!("Grok reset request failed: {e}")))?;
     let status = response.status();
-    let bytes = read_body_capped(response, MAX_BODY_BYTES).await?;
     if !status.is_success() {
         return Err(AppError::Http {
             status: status.as_u16(),
             body: String::new(),
         });
     }
+    let bytes = read_body_capped(response, MAX_BODY_BYTES).await?;
     parse_grpc_web(&bytes)
 }
 
@@ -358,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn sends_an_empty_grpc_web_request_with_bearer_auth() {
         let mut auth = tempfile::NamedTempFile::new().unwrap();
-        auth.write_all(br#"{"issuer::client":{"key":"secret-key"}}"#)
+        auth.write_all(br#"{"https://auth.x.ai::client":{"key":"secret-key"}}"#)
             .unwrap();
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -384,7 +384,7 @@ mod tests {
     #[tokio::test]
     async fn an_http_error_reports_no_credentials_and_no_body() {
         let mut auth = tempfile::NamedTempFile::new().unwrap();
-        auth.write_all(br#"{"issuer::client":{"key":"secret-key"}}"#)
+        auth.write_all(br#"{"https://auth.x.ai::client":{"key":"secret-key"}}"#)
             .unwrap();
         let mut server = mockito::Server::new_async().await;
         let mock = server

@@ -12,8 +12,10 @@ use crate::format::{
 use crate::pacing::PaceSeverity;
 use crate::pango::{color_span, escape, severity_color, severity_for};
 use crate::theme::Theme;
-use crate::tooltip::{Line as TooltipLine, push_window, render_bordered};
-use crate::usage::{OpenAiSnapshot, OpenAiSource};
+use crate::tooltip::{
+    Line as TooltipLine, WindowRow, push_window, push_window_with_row, render_bordered,
+};
+use crate::usage::{OpenAiSnapshot, OpenAiSource, UsageWindow};
 use crate::vendor::{RenderOpts, VendorId, VendorOutcome};
 use crate::waybar::{Class, WaybarOutput};
 
@@ -79,6 +81,20 @@ pub fn build_placeholders(
         ("oai_weekly_elapsed", weekly.elapsed),
         ("oai_weekly_pace", weekly.ratio_pace),
         ("oai_weekly_pace_indicator", weekly.point_pace),
+        (
+            "oai_spend_pct",
+            snap.individual_limit
+                .as_ref()
+                .map(|l| l.used_pct.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "oai_spend_reset",
+            snap.individual_limit
+                .as_ref()
+                .map(|l| countdown::format(l.resets_at, now))
+                .unwrap_or_default(),
+        ),
         ("oai_code_review_pct", cr_pct.to_string()),
         ("oai_credit_balance", credit_balance),
         ("oai_local_msgs", local_msgs),
@@ -119,14 +135,15 @@ pub fn build_placeholders(
 /// deserializer (`types.rs`) normalizes every numeric input to a bare count,
 /// so this one place decides "is it a count?" and the two renderers cannot
 /// disagree.
-pub(crate) fn credit_balance_label(c: &crate::usage::OpenAiCredits) -> String {
+pub(crate) fn credit_balance_label(c: &crate::usage::OpenAiCredits) -> Option<String> {
     if c.unlimited {
-        return "unlimited".into();
+        return Some("unlimited".into());
     }
     if credit_balance_is_count(&c.balance) {
-        return group_thousands(c.balance.trim());
+        return Some(group_thousands(c.balance.trim()));
     }
-    c.balance.clone()
+    // Business can report available credits with no balance to display.
+    (!c.balance.trim().is_empty()).then(|| c.balance.clone())
 }
 
 /// `62500` → `62,500`, `-1234.5` → `-1,234.5`: commas between the integer
@@ -172,6 +189,7 @@ pub fn severity(snap: &OpenAiSnapshot) -> PaceSeverity {
         .into_iter()
         .flatten()
         .map(|window| window.utilization_pct)
+        .chain(snap.individual_limit.as_ref().map(|l| l.used_pct))
         .max()
         .unwrap_or(0);
     severity_for(max)
@@ -220,7 +238,7 @@ pub fn render(
     let tooltip = if let Some(fmt) = opts.tooltip_format.as_deref() {
         substitute(fmt, &values)
     } else {
-        render_tooltip(outcome, snap, theme, now)
+        render_tooltip(outcome, snap, theme, opts, now)
     };
 
     WaybarOutput {
@@ -237,18 +255,35 @@ fn default_format(snap: &OpenAiSnapshot) -> &'static str {
     if snap.weekly.is_some() {
         return WEEKLY_ONLY_FORMAT;
     }
+    if snap.individual_limit.is_some() {
+        return "{oai_spend_pct}% · {oai_spend_reset}";
+    }
     NO_WINDOWS_FORMAT
+}
+
+pub(crate) fn spend_detail(limit: &crate::usage::OpenAiSpendLimit, now: DateTime<Utc>) -> String {
+    let remaining = 100 - limit.used_pct;
+    match limit.resets_at {
+        Some(at) => format!(
+            "{remaining}% remaining · resets in {}",
+            countdown::format(Some(at), now)
+        ),
+        None => format!("{remaining}% remaining"),
+    }
 }
 
 fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &OpenAiSnapshot,
     theme: &Theme,
+    opts: &RenderOpts,
     now: DateTime<Utc>,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
     let fg = &theme.fg;
+    let row =
+        |w: &UsageWindow| WindowRow::paced(w, now, opts.pace_tolerance, opts.tooltip_pace_pts);
 
     let mut lines: Vec<TooltipLine> = Vec::new();
     lines.push(TooltipLine::Center(format!(
@@ -259,7 +294,14 @@ fn render_tooltip(
     lines.push(TooltipLine::Body("".into()));
 
     if let Some(session) = snap.session.as_ref() {
-        push_window(&mut lines, "  󰔟  Codex 5h", session, theme, now, None);
+        push_window_with_row(
+            &mut lines,
+            "  󰔟  Codex 5h",
+            session,
+            theme,
+            now,
+            row(session),
+        );
     } else if snap.weekly.is_some() {
         lines.push(TooltipLine::Body(format!(
             " <span foreground='{dim}'>  Codex 5h — Not reported</span>"
@@ -269,14 +311,33 @@ fn render_tooltip(
         if snap.session.is_some() {
             lines.push(TooltipLine::Body("".into()));
         }
-        push_window(&mut lines, "  󰃰  Codex weekly", weekly, theme, now, None);
+        push_window_with_row(
+            &mut lines,
+            "  󰃰  Codex weekly",
+            weekly,
+            theme,
+            now,
+            row(weekly),
+        );
     } else if snap.session.is_some() {
         lines.push(TooltipLine::Body("".into()));
         lines.push(TooltipLine::Body(format!(
             " <span foreground='{dim}'>  Codex weekly — Not reported</span>"
         )));
     }
-    if snap.session.is_none() && snap.weekly.is_none() {
+    if let Some(limit) = &snap.individual_limit {
+        if snap.session.is_some() || snap.weekly.is_some() {
+            lines.push(TooltipLine::Body("".into()));
+        }
+        lines.push(TooltipLine::Body(format!(
+            " <span foreground='{fg}'>Individual limit · {}% used</span>",
+            limit.used_pct
+        )));
+        lines.push(TooltipLine::Body(format!(
+            " <span foreground='{dim}'>{}</span>",
+            spend_detail(limit, now)
+        )));
+    } else if snap.session.is_none() && snap.weekly.is_none() {
         lines.push(TooltipLine::Body(format!(
             " <span foreground='{dim}'>no usage windows reported</span>"
         )));
@@ -338,10 +399,9 @@ fn render_tooltip(
         }
     }
 
-    if let Some(c) = snap.credits.as_ref() {
+    if let Some(label) = snap.credits.as_ref().and_then(credit_balance_label) {
         lines.push(TooltipLine::Body("".into()));
         lines.push(TooltipLine::Sep);
-        let label = credit_balance_label(c);
         lines.push(TooltipLine::Body(format!(
             " <span foreground='{fg}'>  󰄑  Credits</span>"
         )));
@@ -415,6 +475,7 @@ impl From<FetchOutcome> for VendorOutcome {
 mod tests {
     use super::*;
     use crate::usage::{OpenAiSnapshot, OpenAiSource, UsageWindow};
+    use chrono::TimeZone;
 
     fn sample() -> OpenAiSnapshot {
         OpenAiSnapshot {
@@ -430,6 +491,7 @@ mod tests {
                 window_duration: chrono::Duration::days(7),
             }),
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -504,6 +566,31 @@ mod tests {
         let values = build_placeholders(&s, &opts(), Utc::now());
         assert_eq!(values["oai_session_pct"], "");
         assert_eq!(values["oai_weekly_pct"], "66");
+    }
+
+    #[test]
+    fn business_spend_limit() {
+        // A Business account can have a per-user cap without any rolling windows.
+        let response: crate::openai::types::UsageResponse = serde_json::from_str(
+            r#"{
+            "plan_type":"business","rate_limit":null,
+            "credits":{"has_credits":true,"unlimited":false,"balance":null},
+            "spend_control":{"individual_limit":{"unit":"credit","used_percent":24,
+                "remaining_percent":76,"reset_at":1800000000}}
+        }"#,
+        )
+        .unwrap();
+        let now = DateTime::from_timestamp(1799996400, 0).unwrap();
+        let cached = serde_json::to_string(&response).unwrap();
+        let response: crate::openai::types::UsageResponse = serde_json::from_str(&cached).unwrap();
+        let s = response.into_snapshot_at(None, Some(now)).unwrap();
+        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), now);
+        assert!(out.text.contains("24%"), "{}", out.text);
+        assert!(out.tooltip.contains("76% remaining"));
+        assert!(out.text.contains("1h 00m"));
+        assert!(!out.tooltip.contains("Credits"));
+        assert!(!out.tooltip.contains("no usage windows reported"));
+        assert!(s.session.is_none() && s.weekly.is_none());
     }
 
     #[test]
@@ -697,13 +784,135 @@ mod tests {
         assert_eq!(severity(&s), PaceSeverity::Critical);
     }
 
-    /// Codex was left out of the tooltip pace change on purpose. It calls the
-    /// stable `push_window`, so the glyph the row helper learned must not leak
-    /// through that path.
     #[test]
-    fn tooltip_rows_carry_no_pace_glyph() {
-        let s = sample();
-        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), Utc::now());
+    fn tooltip_shows_pace_arrows_for_session_and_weekly() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, 0).unwrap();
+        let mut s = sample();
+        s.session = Some(UsageWindow {
+            utilization_pct: 80,
+            resets_at: Some(now + chrono::Duration::hours(3)),
+            window_duration: chrono::Duration::hours(5),
+        });
+        s.weekly = Some(UsageWindow {
+            utilization_pct: 5,
+            resets_at: Some(now + chrono::Duration::days(6)),
+            window_duration: chrono::Duration::days(7),
+        });
+
+        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), now);
+        assert!(out.tooltip.contains("80% ↑"), "{}", out.tooltip);
+        assert!(out.tooltip.contains("5% ↓"), "{}", out.tooltip);
+
+        s.weekly.as_mut().unwrap().resets_at = None;
+        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), now);
+        assert!(out.tooltip.contains("5% →"), "{}", out.tooltip);
+    }
+
+    #[test]
+    fn tooltip_elapsed_marker_and_point_glyph_stay_behind_tooltip_pace_pts() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, 0).unwrap();
+        let mut s = sample();
+        s.session = Some(UsageWindow {
+            utilization_pct: 42,
+            resets_at: Some(now + chrono::Duration::hours(3)),
+            window_duration: chrono::Duration::hours(5),
+        });
+        s.weekly = Some(UsageWindow {
+            utilization_pct: 30,
+            resets_at: Some(now + chrono::Duration::hours(84)),
+            window_duration: chrono::Duration::days(7),
+        });
+
+        let theme = Theme {
+            marker: "#123abc".into(),
+            ..Theme::default()
+        };
+        let plain = render(&oc(s.clone()), &s, &theme, &opts(), now);
+        let paced = render(
+            &oc(s.clone()),
+            &s,
+            &theme,
+            &RenderOpts {
+                tooltip_pace_pts: true,
+                ..opts()
+            },
+            now,
+        );
+        assert!(plain.tooltip.contains("42% →"), "{}", plain.tooltip);
+        assert!(paced.tooltip.contains("42% ↑"), "{}", paced.tooltip);
+        let marker = "<span foreground='#123abc'>█</span>";
+        assert!(!plain.tooltip.contains(marker), "{}", plain.tooltip);
+        assert_eq!(
+            paced.tooltip.matches(marker).count(),
+            2,
+            "{}",
+            paced.tooltip
+        );
+    }
+
+    #[test]
+    fn tooltip_pace_respects_pace_tolerance() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, 0).unwrap();
+        let mut s = sample();
+        s.session = Some(UsageWindow {
+            utilization_pct: 44,
+            resets_at: Some(now + chrono::Duration::hours(3)),
+            window_duration: chrono::Duration::hours(5),
+        });
+        s.weekly = None;
+
+        let tight = render(&oc(s.clone()), &s, &Theme::default(), &opts(), now);
+        let wide = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &RenderOpts {
+                pace_tolerance: 15,
+                ..opts()
+            },
+            now,
+        );
+        assert!(tight.tooltip.contains("44% ↑"), "{}", tight.tooltip);
+        assert!(wide.tooltip.contains("44% →"), "{}", wide.tooltip);
+    }
+
+    #[test]
+    fn code_review_and_additional_limits_stay_unpaced_in_tooltip() {
+        let now = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, 0).unwrap();
+        let mut s = sample();
+        s.session = None;
+        s.weekly = None;
+        s.code_review = Some(UsageWindow {
+            utilization_pct: 80,
+            resets_at: Some(now + chrono::Duration::days(3)),
+            window_duration: chrono::Duration::days(7),
+        });
+        s.additional_limits = vec![crate::usage::OpenAiNamedLimit {
+            name: "GPT-5.3-Codex-Spark".into(),
+            session: Some(UsageWindow {
+                utilization_pct: 70,
+                resets_at: Some(now + chrono::Duration::hours(3)),
+                window_duration: chrono::Duration::hours(5),
+            }),
+            weekly: Some(UsageWindow {
+                utilization_pct: 25,
+                resets_at: Some(now + chrono::Duration::days(4)),
+                window_duration: chrono::Duration::days(7),
+            }),
+        }];
+
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &RenderOpts {
+                tooltip_pace_pts: true,
+                ..opts()
+            },
+            now,
+        );
+        assert!(out.tooltip.contains("Code review (weekly)"));
+        assert!(out.tooltip.contains("GPT-5.3-Codex-Spark (5h)"));
         for glyph in ['↑', '→', '↓'] {
             assert!(!out.tooltip.contains(glyph), "{}", out.tooltip);
         }

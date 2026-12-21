@@ -41,10 +41,10 @@ pub async fn fetch_snapshot(
     cache.ensure_dir()?;
     let _lock = acquire_lock_async(&cache.lock_path(), LOCK_TIMEOUT).await?;
     let target = target_key(endpoints, token);
-    if let Some(bytes) = cache.fresh_payload(ttl)?
-        && let Ok(snapshot) = parse_cache(&bytes, &target)
+    if let Some(outcome) =
+        crate::outcome::fresh_cached(cache, ttl, |bytes| parse_cache(bytes, &target))?
     {
-        return Ok(crate::outcome::Outcome::cached(snapshot, cache, false));
+        return Ok(outcome);
     }
     match fetch_live(client, token, endpoints).await {
         Ok(snapshot) => {
@@ -104,13 +104,13 @@ async fn fetch_live(
     .await
     .map_err(|_| AppError::Transport("GitHub Copilot request timed out".into()))??;
     let status = response.status();
-    let bytes = read_body_capped(response, MAX_BODY_BYTES).await?;
     if !status.is_success() {
         return Err(AppError::Http {
             status: status.as_u16(),
             body: status_message(status.as_u16()).into(),
         });
     }
+    let bytes = read_body_capped(response, MAX_BODY_BYTES).await?;
     let response: Response =
         serde_json::from_slice(&bytes).map_err(|_| AppError::Schema(SCHEMA_ERROR.to_string()))?;
     to_snapshot(response)
@@ -272,6 +272,56 @@ mod tests {
         let cached = std::fs::read_to_string(cache.payload_path()).unwrap();
         assert!(!cached.contains("mock-oauth-token"));
         assert!(!cached.contains("private account data"));
+    }
+
+    #[tokio::test]
+    async fn another_tokens_cache_waits_out_an_active_backoff() {
+        let mut server = mockito::Server::new_async().await;
+        let request = server
+            .mock("GET", "/copilot_internal/user")
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(dir.path());
+        let endpoints = Endpoints {
+            user: format!("{}/copilot_internal/user", server.url()),
+        };
+        let snapshot = Snapshot {
+            plan: "pro".into(),
+            premium: Some(Quota {
+                percent_remaining: 80,
+                entitlement: Some(300),
+                remaining: Some(240),
+                unlimited: false,
+            }),
+            chat: None,
+            completions: None,
+            reset_at: None,
+        };
+        // Cached under the previous token: refused, but the backoff holds.
+        let seed = serde_json::json!({
+            "target": target_key(&endpoints, "previous-oauth-token"),
+            "snapshot": snapshot,
+        });
+        let bytes = serde_json::to_vec(&seed).unwrap();
+        cache.write_payload(&bytes).unwrap();
+        cache.write_last_error(429, "rate limited");
+        let deadline = std::fs::read(cache.retry_after_path()).unwrap();
+
+        let err = fetch_snapshot(
+            &reqwest::Client::new(),
+            "mock-oauth-token",
+            &cache,
+            &endpoints,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Http { status: 429, .. }), "{err:?}");
+        request.assert_async().await;
+        assert_eq!(cache.maybe_payload().unwrap().unwrap(), bytes);
+        assert_eq!(std::fs::read(cache.retry_after_path()).unwrap(), deadline);
     }
 
     #[tokio::test]

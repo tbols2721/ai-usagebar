@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {commandFailure, elapsedPercent, errorLine, finitePercent, formatDuration, formatReset, metricDetail,
     parseReport, projectEntry, summarize, brandSlug, trendUnsupported} from './report-model.js';
+import {compactRows} from './metric-context.js';
 
 const now = Date.parse('2026-09-24T18:00:00Z');
 const labels = rows => rows.map(row => `${row.type}:${row.label}`);
@@ -134,7 +135,7 @@ const antigravity = projectEntry({
         {type: 'text', label: 'Session', value: ''},
         {type: 'metric', label: 'Gemini', percent: 0, detail: 'Resets in 4h 52m',
             reset_at: '2026-09-24T22:52:00Z'},
-        {type: 'metric', label: 'Claude & GPT OSS', percent: 0, detail: 'Resets in 4h 52m',
+        {type: 'metric', label: 'Third-party models', percent: 0, detail: 'Resets in 4h 52m',
             reset_at: '2026-09-24T22:52:00Z'},
         {type: 'text', label: 'Weekly', value: ''},
         {type: 'metric', label: 'Gemini', percent: 25, detail: 'Resets in 1d 20h',
@@ -142,7 +143,9 @@ const antigravity = projectEntry({
     ],
 }, now);
 assert.deepEqual(labels(antigravity.rows),
-    ['text:Session', 'metric:Gemini', 'metric:Claude & GPT OSS', 'text:Weekly', 'metric:Gemini']);
+    ['text:Session', 'metric:Gemini', 'metric:Third-party models', 'text:Weekly', 'metric:Gemini']);
+assert.deepEqual(compactRows(antigravity.rows).map(row => row.label),
+    ['Session · Gemini', 'Session · Third-party models', 'Weekly · Gemini']);
 assert.equal(antigravity.rows[1].detail, '');
 assert.equal(antigravity.rows[1].elapsed, null);
 
@@ -215,6 +218,10 @@ const grouped = projectEntry({
 }, now);
 assert.deepEqual(labels(grouped.rows), ['metric:Overall', 'group:Breakdown', 'metric:Chat',
     'metric:Imagine', 'text:Plan', 'group:Breakdown', 'metric:Voice']);
+assert.deepEqual(compactRows(grouped.rows).map(row => row.label),
+    ['Overall', 'Breakdown · Chat', 'Breakdown · Imagine', 'Breakdown · Voice']);
+const balanceOnly = [{type: 'text', label: 'Balance', value: '10'}];
+assert.deepEqual(compactRows(balanceOnly), balanceOnly);
 
 // A section kind a newer binary adds degrades to a readable line.
 assert.deepEqual(projectEntry({id: 'x', sections: [{type: 'gauge', label: 'Future', value: '7'}]}, now).rows,
@@ -289,7 +296,7 @@ assert.deepEqual(preview(claude).rows.map(row => [row.label, row.valueText]),
 assert.equal(preview(claude).remaining, 0);
 assert.deepEqual(preview(custom).rows.map(row => row.label), ['Daily (1d)', 'Burst (3h)']);
 assert.deepEqual(preview(antigravity).rows.map(row => row.label),
-    ['Session · Gemini', 'Session · Claude & GPT OSS']);
+    ['Session · Gemini', 'Session · Third-party models']);
 assert.equal(preview(antigravity).remaining, 1);
 assert.deepEqual(preview(grouped).rows.map(row => row.label), ['Overall', 'Breakdown · Chat']);
 assert.equal(preview(grouped).remaining, 2);

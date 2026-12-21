@@ -79,7 +79,7 @@ slide rather than reset, so every weekly reset placeholder is empty by design.
 | Devin | `dvn` | Cline | `cln` |
 | Muse Code | `msc` | Synthetic | `syn` |
 | Droid | `drd` | DeepRelay | `drl` |
-| Mistral | `mis` | | |
+| Mistral | `mis` | OpenKodo | `okd` |
 
 The same codes ride the `ai-usagebar usage --json` report as each entry's
 `short_name`, so a native frontend can draw a Waybar-style provider tag without
@@ -94,13 +94,13 @@ has one pool, so it maps `kiro_pct` to both percentage slots, and Nous Research
 maps `nous_pct` and `nous_renewal` the same way.
 
 Claude and Codex also provide `*_elapsed`, `*_pace`, and `*_bar` families.
-Z.AI, MiniMax, OpenCode Go, and Cursor provide elapsed aliases plus provider-specific pace families.
+Z.AI, MiniMax, OpenCode Go, Kimi, and Cursor provide elapsed aliases plus provider-specific pace families.
 Antigravity provides elapsed values plus `{session_model}`, `{weekly_model}`,
 `{scoped_model}`, and `{extra_model}` for whichever of its four windows the
 running product reports — a product that exposes only weekly buckets leaves the
 5-hour placeholders empty rather than reporting a figure it never received.
 Model and plan names are Pango-escaped at the placeholder boundary, so a name
-like `Claude & GPT OSS` can never break the bar's markup (non-Pango consumers
+containing `&` can never break the bar's markup (non-Pango consumers
 see the escaped form, e.g. `&amp;`).
 Provider-specific families such as `{oai_*}`, `{zai_*}`, `{or_*}`, and
 `{orc_*}` exist only for their own provider. Any other provider prints them
@@ -146,16 +146,31 @@ selects — most of the time both are `0`.
 `{oai_session_elapsed}`, `{oai_session_pace}`,
 `{oai_session_pace_indicator}`, `{oai_weekly_*}`,
 `{oai_code_review_pct}`, `{oai_credit_balance}`, `{oai_local_msgs}`,
-`{oai_cloud_msgs}`, `{oai_resets_available}`, `{oai_resets}`
+`{oai_cloud_msgs}`, `{oai_resets_available}`, `{oai_resets}`,
+`{oai_spend_pct}`, `{oai_spend_reset}`
+
+`{oai_spend_pct}` shows the percentage of the individual spending limit used.
+`{oai_spend_reset}` shows the time until it resets. Both are empty without
+an individual limit. The default widget uses these values when neither
+rolling window is available.
 
 Session and weekly families are empty when the API omits that window. The
-default widget automatically uses weekly values for a weekly-only response.
+default widget automatically uses weekly values for a weekly-only response. The
+default tooltip shows ratio pace arrows on `Codex 5h` and `Codex weekly`
+(honoring `--pace-tolerance`) and switches to point-delta arrows with elapsed
+bar markers behind `--tooltip-pace-pts`.
+
+When a response supplies only a relative reset interval, cached readings keep
+the deadline anchored to their original timestamp. Reusing them during the
+cache TTL, rate-limit backoff, or a failed refresh does not restart the countdown.
+An explicit reset timestamp from the API takes priority.
 
 `{oai_resets_available}` is the number of banked rate-limit reset credits —
 the ones Codex lets you redeem by hand, not the automatic window rollover in
 `{oai_session_reset}`. `{oai_resets}` is the compact count (`2 resets
 available`). The panel lists each credit on its own row with title and
-expiry. Accounts that have never earned one report `0`.
+expiry. If the separate expiry request fails or times out, the usage and
+credit count remain available. Accounts that have never earned one report `0`.
 
 - `{oai_extra_limits}` lists Codex's *named* limits with their worst window
   (`GPT-5.3-Codex-Spark 34% · gpt-reserve 71%`), and is empty for an account
@@ -289,26 +304,35 @@ US dollars. `{dif_limit}` is the monthly spending limit or `no limit`, and
 
 `{kimi_plan}`, `{kimi_weekly_pct}`, `{kimi_weekly_used}`,
 `{kimi_weekly_limit}`, `{kimi_weekly_remaining}`, `{kimi_weekly_reset}`,
+`{kimi_weekly_elapsed}`, `{kimi_weekly_pace}`, `{kimi_weekly_pace_indicator}`,
 `{kimi_window_pct}`, `{kimi_window_used}`, `{kimi_window_limit}`,
-`{kimi_window_remaining}`, `{kimi_window_reset}`,
-`{kimi_monthly_pct}`, `{kimi_monthly_reset}`
+`{kimi_window_remaining}`, `{kimi_window_reset}`, `{kimi_window_elapsed}`,
+`{kimi_window_pace}`, `{kimi_window_pace_indicator}`, `{kimi_monthly_pct}`,
+`{kimi_monthly_reset}`
 
 These cover the subscription quota and rolling five-hour window from
 `api.kimi.com/coding/v1/usages`. The default format is
 `5h {kimi_window_pct}% · 7d {kimi_weekly_pct}%`, shortest window first like
 every other two-window vendor. Generic aliases are `{plan}` for the plan,
-`{weekly_pct}` for weekly usage, and `{session_pct}` for the five-hour
-window.
+`{weekly_pct}` / `{weekly_reset}` / `{weekly_elapsed}` for weekly usage, and
+`{session_pct}` / `{session_reset}` / `{session_elapsed}` for the five-hour
+window. A present rolling or weekly window whose API response omits its reset
+uses the shared neutral pacing values: elapsed `0` and arrow `→`; an absent
+window returns empty elapsed and pace strings. `--pace-tolerance` controls the
+ratio pace glyph, and `--tooltip-pace-pts` selects the point-delta glyph and
+elapsed marker on the 5h and 7d tooltip rows. The order-date monthly pool has
+no fixed length and stays unpaced. The TUI and usage report omit pace
+details when the reset is missing or has already passed.
 
 Accounts on the newer response shape have no weekly bucket — only the
 combined monthly pool — so the weekly placeholders (`kimi_weekly_*` and the
-`weekly_pct`/`weekly_reset` aliases) render empty there, and
+`weekly_pct`/`weekly_reset`/`weekly_elapsed` aliases) render empty there, and
 `{kimi_monthly_pct}` / `{kimi_monthly_reset}` carry the monthly pool
 instead. On legacy-shape accounts the monthly placeholders render empty.
 The default format follows the shape: newer-shape accounts get
 `5h {kimi_window_pct}% · mo {kimi_monthly_pct}%`. When Kimi reports no rolling
 five-hour window, the window placeholders (`kimi_window_*` and the
-`session_pct`/`session_reset` aliases) render empty, and the default format
+`session_pct`/`session_reset`/`session_elapsed` aliases) render empty, and the default format
 shows only the long window the account has (`7d {kimi_weekly_pct}%` or
 `mo {kimi_monthly_pct}%`).
 
@@ -321,7 +345,7 @@ row and includes that pool when choosing the Overview headline.
 
 These cover the desktop app's weekly included-usage pool from
 `api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus`
-(Linux and macOS). The default format is `{gbt_weekly_pct}%`. Generic
+(Linux, macOS, Windows). The default format is `{gbt_weekly_pct}%`. Generic
 aliases are `{plan}` and `{weekly_pct}` / `{weekly_reset}`. There is no 5-hour
 session, so `{session_pct}` and its related placeholders remain empty.
 `{weekly_elapsed}` aliases `{gbt_weekly_elapsed}`, the elapsed percentage of
@@ -394,8 +418,9 @@ USD; the China service uses CNY.
 SuperGrok is the subscription path. It is separate from the Grok Management
 API prepaid balance. Billing comes from the endpoint the official Grok CLI
 uses for `/usage` (`cli-chat-proxy.grok.com/v1/billing`), with the CLI's
-`x.ai/billing` ACP extension as a fallback for builds where that endpoint is
-unavailable. That route is not published on docs.x.ai. See
+`grok usage --json` and then its `x.ai/billing` ACP extension as fallbacks
+when that endpoint cannot be used (Grok Build 2.x's unified sign-in, or an
+older build). That route is not published on docs.x.ai. See
 [docs/grok.md](grok.md).
 
 The HTTPS path reads the `key` from the login's `auth.json` and uses it inside
@@ -418,7 +443,8 @@ spend from completed daily buckets in the Admin API `cost_report`.
 empty when the report has no dated bucket).
 
 - With a positive finite `monthly_limit`, the headline looks like
-  `$1.34 / $1000 · 0%`.
+  `$1.34 / $1000 · 0%`. The headline and `{aapi_limit}` keep cents for
+  fractional limits, as in `$3.75 / $7.50 · 50%`.
 - Without a limit, it looks like `$1.34/mo`.
 - `{plan}`, `{session_pct}`, and `{weekly_pct}` are generic aliases. Both
   percentage aliases use spend versus limit.
@@ -551,11 +577,12 @@ elapsed or pace placeholders.
 
 The rolling windows are priced in dollars, so the `*_used` and `*_cap`
 placeholders expand to money rather than counts. The monthly family describes
-the plan's credit allowance as a window: `{cc_monthly_used}` is the spend
-derived from the credit ledger against the plan pool, and
-`{cc_monthly_reset}` is the subscription's billing period end, when the
-ledger refills. A plan the release does not know, or a response without the
-credit ledger, leaves the monthly family and `{cc_credits_reset}` at `—`.
+the plan's credit allowance as a window: `{cc_monthly_used}` and
+`{cc_credits_spent}` reflect only the plan's monthly pool. `{cc_credits}`
+sums the spendable monthly, purchased, and free credits. An unknown plan or
+missing monthly balance leaves the monthly spend and window at `—`.
+The window resets at the subscription's billing period end, which is also
+shown separately as `{cc_credits_reset}` when available.
 `{session_pct}` and `{weekly_pct}` alias the 5-hour and weekly windows.
 
 
@@ -617,6 +644,32 @@ is `—`. See [ollama-setup.md](ollama-setup.md).
 `{ull_balance}` is available prepaid USD, `{ull_total}` is the full wallet
 balance, and `{ull_held}` is the amount set aside for in-flight requests.
 No quota percentage or reset is reported. The vendor short name is `ull`.
+
+## Venice
+
+`{ve_usd}`, `{ve_diem}`, and `{ve_credits}` show the three separate
+balances. `{ve_access}` is `available` or `blocked`. The bar defaults to
+`{ve_usd}`; the short name is `ven`. No percentage or reset is reported.
+
+## BF16
+
+`{bf16_balance}` is the available prepaid USD balance, and `{bf16_reserved}`
+is the reserved USD balance when reported. `{bf16_tier}` is the account rate
+tier, `{bf16_concurrency}` is live in-flight concurrency (`in_use/limit`), and
+`{bf16_rpm}` is the requests-per-minute limit when reported. Optional fields
+are empty when absent. The bar defaults to `{bf16_balance}`; the short name is
+`bfa`. No percentage or reset is reported.
+
+## OpenKodo
+
+`{okd_5h_pct}`, `{okd_7d_pct}`, and `{okd_monthly_pct}` are the used shares of
+the 5-hour window, the 7-day window, and the whole plan; each has a matching
+`_reset`. The 5-hour and 7-day windows also have `_elapsed`, `_pace`, and
+`_pace_indicator`, and fill the generic `{session_*}` and `{weekly_*}`
+placeholders. The monthly period follows the subscription date, so it is not
+paced. `{okd_plan}` is the plan name. A window the API does not report shows
+`—`. The bar defaults to `{okd_5h_pct}% · {okd_5h_reset}`; the short name is
+`okd`.
 
 ## Experiential Labs
 

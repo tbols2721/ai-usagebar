@@ -15,18 +15,19 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use ai_usagebar::config::Config;
+use ai_usagebar::config::{Config, RuntimeConfig};
 use ai_usagebar::tui::app::{
     ANTHROPIC_REFRESH_STAGGER, App, FooterAction, Freshness, REFRESH_INTERVAL, TabId, TabState,
-    all_tabs_with_desktop, refresh_one, refresh_stagger, tabs_with_desktop,
+    all_tabs_with_desktop, refresh_one_with_config, refresh_stagger, tabs_with_desktop,
 };
+use ai_usagebar::tui::style::active_theme;
 use ai_usagebar::tui::view::draw;
 use ai_usagebar::vendor::HTTP_CLIENT_TIMEOUT;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -104,7 +105,7 @@ where
 async fn run() -> io::Result<()> {
     // Report a broken config instead of silently starting on defaults, and do
     // it before raw mode so the message is actually readable.
-    let mut config = Config::load().map_err(|e| {
+    let mut config = RuntimeConfig::load().map_err(|e| {
         io::Error::other(format!(
             "{} could not be loaded: {e}\n\
              Fix the file (or move it aside) and try again.",
@@ -156,6 +157,8 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(e);
         }
+        // Older Windows consoles may not support this optional terminal mode.
+        let _ = execute!(stdout, EnableBracketedPaste);
         Ok(Self)
     }
 }
@@ -164,6 +167,8 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Best-effort: we are often unwinding, so there is nowhere to report.
         let mut stdout = io::stdout();
+        // Keep this separate so unsupported paste mode cannot skip cleanup.
+        let _ = execute!(stdout, DisableBracketedPaste);
         let _ = execute!(
             stdout,
             LeaveAlternateScreen,
@@ -225,12 +230,12 @@ enum RefreshEvent {
 /// from where they were browsing would be rude.
 fn reload_config(
     app: &mut App,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
     client: &Client,
     tx: &mpsc::UnboundedSender<RefreshEvent>,
     reselect_primary: bool,
 ) -> bool {
-    let Ok(reloaded) = Config::load() else {
+    let Ok(reloaded) = RuntimeConfig::load() else {
         return false;
     };
     *config = reloaded;
@@ -250,7 +255,7 @@ async fn event_loop<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     client: &Client,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
 ) -> io::Result<()>
 where
     io::Error: From<B::Error>,
@@ -282,6 +287,11 @@ where
                 Ok(Event::Key(k)) => {
                     if input_tx.send(InputEvent::Key(k)).is_err() {
                         return; // receiver gone: the TUI is shutting down.
+                    }
+                }
+                Ok(Event::Paste(text)) => {
+                    if input_tx.send(InputEvent::Paste(text)).is_err() {
+                        return;
                     }
                 }
                 Ok(Event::Mouse(m)) => {
@@ -341,6 +351,7 @@ where
             // Hot-reload config.toml when it changes on disk (external editor,
             // `ai-usagebar account add`, etc.), preserving the current tab.
             _ = config_poll.tick() => {
+                app.theme = active_theme();
                 let now = config_stamp();
                 if now != last_config_stamp
                     && reload_config(app, config, client, &tx, false)
@@ -356,6 +367,10 @@ where
                     return Ok(()); // reader thread ended: stdin closed.
                 };
                 let k = match input {
+                    InputEvent::Paste(text) => {
+                        handle_paste(app, &text);
+                        continue;
+                    }
                     InputEvent::Resize { cols, rows } => {
                         // Prefer resize() over clear(): clear() snapshots the
                         // cursor via DSR (\x1b[6n) and can hang/fail when the
@@ -484,8 +499,18 @@ where
 /// Crossterm events the dedicated reader thread forwards into the async loop.
 enum InputEvent {
     Key(event::KeyEvent),
+    Paste(String),
     Mouse(event::MouseEvent),
     Resize { cols: u16, rows: u16 },
+}
+
+/// A paste is text for the focused credential field, never dashboard shortcuts.
+fn handle_paste(app: &mut App, text: &str) {
+    if app.context.is_none()
+        && let Some(settings) = app.settings.as_mut()
+    {
+        ai_usagebar::tui::settings::handle_paste(settings, text);
+    }
 }
 
 /// An effect requested by a click after it has been hit-tested against the
@@ -527,7 +552,7 @@ fn spawn_context_scan(
 fn spawn_all(
     app: &mut App,
     client: &Client,
-    config: &Config,
+    config: &RuntimeConfig,
     tx: &mpsc::UnboundedSender<RefreshEvent>,
 ) {
     let tabs = app.tabs_meta.clone();
@@ -543,7 +568,7 @@ fn spawn_one(
     app: &mut App,
     tab: TabId,
     client: &Client,
-    config: &Config,
+    config: &RuntimeConfig,
     tx: &mpsc::UnboundedSender<RefreshEvent>,
     delay: Duration,
 ) {
@@ -561,7 +586,7 @@ fn spawn_one(
         // Each result is sent as it arrives: a slow status page must not hold
         // back the usage reading it sits beside.
         let usage = async {
-            let state = refresh_one(&client, &cfg, &tab, Freshness::Cached).await;
+            let state = refresh_one_with_config(&client, &cfg, &tab, Freshness::Cached).await;
             let _ = tx.send(RefreshEvent::State(generation, tab.clone(), state));
         };
         let status = async {
@@ -579,7 +604,7 @@ fn spawn_one(
 fn refresh_active(
     app: &mut App,
     client: &Client,
-    config: &Config,
+    config: &RuntimeConfig,
     tx: &mpsc::UnboundedSender<RefreshEvent>,
 ) {
     if app.overview {
@@ -656,7 +681,7 @@ fn handle_mouse(app: &mut App, m: &event::MouseEvent) -> Option<MouseAction> {
             if let Some(i) = picked
                 && let Some(vendor) = s.primary_choices.get(i).copied()
             {
-                s.primary = vendor;
+                s.select_primary(vendor);
             }
             s.picker = None;
             return None;
@@ -685,11 +710,14 @@ fn handle_mouse(app: &mut App, m: &event::MouseEvent) -> Option<MouseAction> {
             SettingsRow::OpenPicker => {
                 // The name cell opens the vendor picker anchored under the
                 // radio row, cursor on the current pick.
-                let cursor = s
-                    .primary_choices
-                    .iter()
-                    .position(|v| *v == s.primary)
-                    .unwrap_or(0);
+                let cursor = if s.primary_selected {
+                    s.primary_choices
+                        .iter()
+                        .position(|v| *v == s.primary)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 s.picker = Some(PrimaryPicker { cursor, scroll: 0 });
                 None
             }
@@ -735,7 +763,7 @@ fn handle_mouse(app: &mut App, m: &event::MouseEvent) -> Option<MouseAction> {
 fn apply_settings_action(
     action: ai_usagebar::tui::settings::Action,
     app: &mut App,
-    config: &mut Config,
+    config: &mut RuntimeConfig,
     client: &Client,
     tx: &mpsc::UnboundedSender<RefreshEvent>,
     last_config_stamp: &mut Option<ConfigStamp>,
@@ -792,6 +820,7 @@ mod tests {
             focus: SFocus::Vendor(index),
             primary_choices: VendorId::all().to_vec(),
             primary: VendorId::Anthropic,
+            primary_selected: true,
             keys: ai_usagebar::tui::settings::KEY_VENDORS
                 .iter()
                 .map(|_| KeyInput::default())
@@ -929,7 +958,17 @@ mod tests {
         ] {
             let rows = provider_row_positions(&terminal, label);
             assert_eq!(rows.len(), 1, "{label} must render exactly once");
-            let _ = handle_mouse(&mut app, &click_at(30, rows[0]));
+            let buffer = terminal.backend().buffer();
+            let row = rows[0];
+            let column = (buffer.area.left()..buffer.area.right())
+                .find(|&x| {
+                    label.chars().enumerate().all(|(offset, ch)| {
+                        let col = x + offset as u16;
+                        col < buffer.area.right() && buffer[(col, row)].symbol() == ch.to_string()
+                    })
+                })
+                .expect("provider label must be visible");
+            let _ = handle_mouse(&mut app, &click_at(column, row));
             assert_eq!(
                 app.settings.as_ref().unwrap().focus,
                 SFocus::Vendor(expected),
@@ -1485,6 +1524,31 @@ mod tests {
                 Some(MouseAction::Footer(action)) if action == expected
             ));
         }
+    }
+
+    #[test]
+    fn paste_only_reaches_settings_without_a_context_overlay() {
+        let mut app = settings_focused_on_provider(0);
+        app.settings.as_mut().unwrap().focus = ai_usagebar::tui::settings::Focus::Key(0);
+        handle_paste(&mut app, "test-key");
+        assert_eq!(app.settings.as_ref().unwrap().keys[0].buf, "test-key");
+        assert!(!app.settings.as_ref().unwrap().keys[0].revealed);
+        app.context = Some(ai_usagebar::tui::context::ContextState::new(
+            ai_usagebar::config::ContextLayout::Split,
+        ));
+        handle_paste(&mut app, "sqrc");
+        assert_eq!(app.settings.as_ref().unwrap().keys[0].buf, "test-key");
+        assert!(app.context.is_some());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn paste_on_dashboard_never_acts_as_shortcuts() {
+        let mut app = app_with_two();
+        handle_paste(&mut app, "sqrc\u{3}\u{13}");
+        assert!(app.settings.is_none());
+        assert!(app.context.is_none());
+        assert!(!app.quit);
     }
 
     #[test]

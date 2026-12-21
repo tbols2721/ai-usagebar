@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -369,6 +369,9 @@ pub fn compact_cells(snapshot: &VendorSnapshot) -> (String, Vec<(String, PaceSev
             if let Some(w) = &s.weekly {
                 cells.push(pct("7d", w.utilization_pct));
             }
+            if let Some(limit) = &s.individual_limit {
+                cells.push(pct("spend", limit.used_pct));
+            }
             if cells.is_empty() {
                 cells.push(("—".into(), PaceSeverity::Low));
             }
@@ -445,6 +448,34 @@ pub fn compact_cells(snapshot: &VendorSnapshot) -> (String, Vec<(String, PaceSev
             (s.tier_name().unwrap_or_default().into(), cells)
         }
         VendorSnapshot::MartLlm(s) => (String::new(), vec![usd_cell(s.available_usd)]),
+        VendorSnapshot::Venice(s) => (
+            String::new(),
+            vec![(usd(s.usd), crate::venice::vendor::severity(s))],
+        ),
+        VendorSnapshot::Bf16(s) => {
+            let mut cells = vec![usd_cell(s.available_usd)];
+            if let Some(concurrency) = s.concurrency {
+                cells.push((
+                    format!("conc {}/{}", concurrency.in_use, concurrency.limit),
+                    PaceSeverity::Low,
+                ));
+            }
+            (
+                crate::bf16::vendor::tier_label(s).unwrap_or_default(),
+                cells,
+            )
+        }
+        VendorSnapshot::OpenKodo(s) => {
+            let cells = [
+                ("5h", s.session.as_ref()),
+                ("wk", s.weekly.as_ref()),
+                ("mo", s.monthly.as_ref()),
+            ]
+            .into_iter()
+            .filter_map(|(label, window)| window.map(|window| pct(label, window.pct())))
+            .collect();
+            (crate::openkodo::vendor::plan_label(s), cells)
+        }
         VendorSnapshot::Fireworks(s) => (
             String::new(),
             vec![(
@@ -723,6 +754,7 @@ pub fn headline_pct(snapshot: &VendorSnapshot) -> Option<i32> {
         VendorSnapshot::Openai(s) => [
             s.session.as_ref().map(|w| w.utilization_pct),
             s.weekly.as_ref().map(|w| w.utilization_pct),
+            s.individual_limit.as_ref().map(|l| l.used_pct),
         ]
         .into_iter()
         .flatten()
@@ -757,6 +789,7 @@ pub fn headline_pct(snapshot: &VendorSnapshot) -> Option<i32> {
             (s.five_hour.is_some() || s.weekly.is_some()).then_some(worst)
         }
         VendorSnapshot::Cline(s) => s.worst_pct(),
+        VendorSnapshot::OpenKodo(s) => s.worst_pct(),
         VendorSnapshot::MuseCode(s) => [s.session.as_ref(), s.weekly.as_ref()]
             .into_iter()
             .flatten()
@@ -819,6 +852,8 @@ pub fn headline_pct(snapshot: &VendorSnapshot) -> Option<i32> {
         | VendorSnapshot::Novita(_)
         | VendorSnapshot::Lyceum(_)
         | VendorSnapshot::MartLlm(_)
+        | VendorSnapshot::Venice(_)
+        | VendorSnapshot::Bf16(_)
         | VendorSnapshot::Fireworks(_)
         | VendorSnapshot::Moonshot(_)
         | VendorSnapshot::Grok(_) => None,
@@ -891,6 +926,9 @@ pub(crate) fn sections_with_metadata_for(
                 VendorSnapshot::Lyceum(s) => lyceum_sections(s),
                 VendorSnapshot::ExperientialLabs(s) => explabs_sections(s, now, pace_tolerance),
                 VendorSnapshot::MartLlm(s) => martllm_sections(s),
+                VendorSnapshot::Venice(s) => venice_sections(s),
+                VendorSnapshot::Bf16(s) => bf16_sections(s),
+                VendorSnapshot::OpenKodo(s) => openkodo_sections(s, now, pace_tolerance),
                 VendorSnapshot::Fireworks(s) => fireworks_sections(s),
                 VendorSnapshot::Moonshot(s) => moonshot_sections(s, prefs),
                 VendorSnapshot::Grok(s) => grok_sections(s, prefs),
@@ -1020,7 +1058,7 @@ fn anthropic_api_sections(s: &crate::usage::AnthropicApiSnapshot) -> SectionBuil
     // notification dedupe key, the popover's stars and hidden rows, Omarchy's
     // pick of a balance row. The covered day changes daily, so it gets a row of
     // its own instead (#470).
-    match (s.limit.filter(|l| *l > 0.0), s.pct()) {
+    match (s.fmt_limit(), s.pct()) {
         (Some(limit), Some(pct)) => {
             let p = pct.clamp(0, 100) as u16;
             v.push_metric(
@@ -1028,7 +1066,7 @@ fn anthropic_api_sections(s: &crate::usage::AnthropicApiSnapshot) -> SectionBuil
                     label: "Spend (mo)".into(),
                     pct: p,
                     severity: severity_for(pct),
-                    value_label: format!("{} of ${:.0}", usd(s.spent), limit),
+                    value_label: format!("{} of {limit}", usd(s.spent)),
                     footnote: format!("{pct}% of monthly limit"),
                 },
                 None,
@@ -1195,7 +1233,19 @@ fn openai_sections(
     } else if s.session.is_some() {
         push_unreported_window(&mut v, "Codex weekly");
     }
-    if s.session.is_none() && s.weekly.is_none() {
+    if let Some(limit) = &s.individual_limit {
+        v.push(Section::Spacer);
+        v.push_metric(
+            Section::Metric {
+                label: "Individual limit".into(),
+                pct: limit.used_pct as u16,
+                severity: severity_for(limit.used_pct),
+                value_label: format!("{}%", limit.used_pct),
+                footnote: crate::openai::vendor::spend_detail(limit, now),
+            },
+            limit.resets_at,
+        );
+    } else if s.session.is_none() && s.weekly.is_none() {
         v.push(Section::Spacer);
         v.push(Section::Text {
             label: "".into(),
@@ -1231,12 +1281,15 @@ fn openai_sections(
                 .collect(),
         });
     }
-    if let Some(c) = &s.credits {
+    if let Some(label) = s
+        .credits
+        .as_ref()
+        .and_then(crate::openai::vendor::credit_balance_label)
+    {
         v.push(Section::Spacer);
-        let body = vec![crate::openai::vendor::credit_balance_label(c)];
         v.push(Section::Block {
             label: "Credits".into(),
-            body,
+            body: vec![label],
         });
     }
     if let Some(credits) = &s.reset_credits {
@@ -1445,7 +1498,7 @@ fn orcarouter_sections(s: &crate::usage::OrcaRouterSnapshot, now: DateTime<Utc>)
     v
 }
 
-/// Antigravity holds two independent pools (Gemini, Claude & GPT OSS), each
+/// Antigravity holds two independent pools (Gemini, Third-party models), each
 /// with a 5-hour and a weekly window. Grouped by window type so the two pools
 /// sit side by side, matching the GNOME dropdown. A per-model pool (Pro's
 /// "Gemini 4 Argon") joins them under the heading of its cadence, in the order
@@ -1510,14 +1563,7 @@ fn cursor_pool_footnote(
     now: DateTime<Utc>,
     tol: u32,
 ) -> String {
-    let Some(window) = s.cycle_window() else {
-        return base;
-    };
-    let pace = pacing::calc(pct, s.reset_at, now, window, tol);
-    format!(
-        "{base} · {}% elapsed · {}",
-        pace.elapsed_pct, pace.point_label
-    )
+    append_active_pace(base, pct, s.reset_at, s.cycle_window(), now, tol)
 }
 
 fn cursor_sections(
@@ -2093,6 +2139,85 @@ fn martllm_sections(s: &crate::usage::MartLlmSnapshot) -> SectionBuilder {
     sections
 }
 
+fn venice_sections(s: &crate::usage::VeniceSnapshot) -> SectionBuilder {
+    let mut sections = SectionBuilder::new(vec![
+        Section::Title {
+            left: crate::vendor::VendorId::Venice.display_name().into(),
+            right: None,
+        },
+        Section::Spacer,
+    ]);
+    for (label, value) in crate::venice::vendor::balance_rows(s) {
+        sections.push(Section::Text {
+            label: label.into(),
+            value,
+        });
+    }
+    sections
+}
+
+fn bf16_sections(s: &crate::usage::Bf16Snapshot) -> SectionBuilder {
+    let mut sections = SectionBuilder::new(vec![
+        Section::Title {
+            left: crate::vendor::VendorId::Bf16.display_name().into(),
+            right: None,
+        },
+        Section::Spacer,
+    ]);
+    for (label, value) in crate::bf16::vendor::account_rows(s) {
+        sections.push(Section::Text {
+            label: label.into(),
+            value,
+        });
+    }
+    sections
+}
+
+fn openkodo_sections(
+    s: &crate::usage::OpenKodoSnapshot,
+    now: DateTime<Utc>,
+    tol: u32,
+) -> SectionBuilder {
+    use crate::openkodo::vendor::{SESSION_WINDOW, WEEKLY_WINDOW, model_rows, plan_label};
+
+    let mut sections = SectionBuilder::new(vec![Section::Title {
+        left: plan_label(s),
+        right: None,
+    }]);
+    for (label, window, duration) in [
+        ("Session (5h)", s.session.as_ref(), SESSION_WINDOW),
+        ("Weekly (7d)", s.weekly.as_ref(), WEEKLY_WINDOW),
+    ] {
+        if let Some(window) = window {
+            let window = window.to_usage_window(duration);
+            push_window(&mut sections, label, &window, now, tol, true);
+        }
+    }
+    // The period follows the subscription date, so it has no fixed length to
+    // pace against or report as `window_secs`.
+    if let Some(window) = s.monthly.as_ref() {
+        let pct = window.pct();
+        sections.push(Section::Spacer);
+        sections.push_metric(
+            Section::Metric {
+                label: "Monthly".into(),
+                pct: pct as u16,
+                severity: severity_for(pct),
+                value_label: format!("{pct}%"),
+                footnote: format!("Resets in {}", countdown::format(window.resets_at, now)),
+            },
+            window.resets_at,
+        );
+    }
+    if !s.models.is_empty() {
+        sections.push(Section::Spacer);
+        for (label, value) in model_rows(s) {
+            sections.push(Section::Text { label, value });
+        }
+    }
+    sections
+}
+
 fn fireworks_sections(s: &crate::usage::FireworksSnapshot) -> SectionBuilder {
     SectionBuilder::new(vec![
         Section::Title {
@@ -2231,15 +2356,14 @@ fn supergrok_sections(
     // needs the exact window length, which only the weekly period has (see
     // below).
     let footnote = match (s.period, s.reset_at) {
-        (crate::usage::SuperGrokPeriod::Weekly, Some(_)) => {
-            let pace = pacing::calc(pct, s.reset_at, now, chrono::Duration::days(7), tol);
-            format!(
-                "Resets in {} · {}% elapsed · {}",
-                countdown::format(s.reset_at, now),
-                pace.elapsed_pct,
-                pace.point_label
-            )
-        }
+        (crate::usage::SuperGrokPeriod::Weekly, Some(_)) => append_active_pace(
+            format!("Resets in {}", countdown::format(s.reset_at, now)),
+            pct,
+            s.reset_at,
+            Some(chrono::Duration::days(7)),
+            now,
+            tol,
+        ),
         (_, Some(_)) => format!("Resets in {}", countdown::format(s.reset_at, now)),
         (_, None) => String::new(),
     };
@@ -2518,11 +2642,11 @@ fn kimi_sections(s: &crate::usage::KimiSnapshot, now: DateTime<Utc>, tol: u32) -
 
     if s.window_limit > 0 {
         let w = window(s.window_pct(), s.window_reset_at, ROLLING_WINDOW);
-        push_window(&mut v, "Rolling window (5h)", &w, now, tol, false);
+        push_window(&mut v, "Rolling window (5h)", &w, now, tol, true);
     }
     if s.has_weekly {
         let w = window(s.weekly_pct(), s.weekly_reset_at, WEEKLY_WINDOW);
-        push_window(&mut v, "Weekly quota", &w, now, tol, false);
+        push_window(&mut v, "Weekly quota", &w, now, tol, true);
     }
     if let Some(monthly_pct) = s.monthly_pct {
         // The monthly pool resets from the order date, so there is no fixed
@@ -2565,18 +2689,8 @@ fn grokbot_sections(
         });
         return v;
     }
-    let footnote = match s.window {
-        Some(window) if window.num_seconds() > 0 && s.reset_at.is_some() => {
-            let pace = pacing::calc(s.weekly_pct, s.reset_at, now, window, tol);
-            format!(
-                "Resets in {} · {}% elapsed · {}",
-                countdown::format(s.reset_at, now),
-                pace.elapsed_pct,
-                pace.point_label
-            )
-        }
-        _ => format!("Resets in {}", countdown::format(s.reset_at, now)),
-    };
+    let base = format!("Resets in {}", countdown::format(s.reset_at, now));
+    let footnote = append_active_pace(base, s.weekly_pct, s.reset_at, s.window, now, tol);
     let metric = Section::Metric {
         label: "Weekly".into(),
         pct: s.weekly_pct.clamp(0, 100) as u16,
@@ -3033,6 +3147,30 @@ fn push_droid_window(
     );
 }
 
+/// Append `" · {N}% elapsed · {point_label}"` only when the window has a
+/// positive duration and its reset deadline still lies in the future, matching
+/// `report::usage_pace`.
+fn append_active_pace(
+    base: String,
+    pct: i32,
+    resets_at: Option<DateTime<Utc>>,
+    window: Option<chrono::Duration>,
+    now: DateTime<Utc>,
+    tol: u32,
+) -> String {
+    if let Some(window) = window.filter(|w| w.num_seconds() > 0)
+        && resets_at.is_some_and(|reset| reset > now)
+    {
+        let pace = pacing::calc(pct, resets_at, now, window, tol);
+        format!(
+            "{base} · {}% elapsed · {}",
+            pace.elapsed_pct, pace.point_label
+        )
+    } else {
+        base
+    }
+}
+
 /// One decimal when it matters ("70.5%"), none when it does not ("70%").
 fn push_window(
     sections: &mut SectionBuilder,
@@ -3043,15 +3181,18 @@ fn push_window(
     show_pacing: bool,
 ) {
     let pct = w.utilization_pct.clamp(0, 100) as u16;
-    let reset_text = countdown::format(w.resets_at, now);
+    let base = format!("Resets in {}", countdown::format(w.resets_at, now));
     let footnote = if show_pacing {
-        let p = pacing::calc(w.utilization_pct, w.resets_at, now, w.window_duration, tol);
-        format!(
-            "Resets in {} · {}% elapsed · {}",
-            reset_text, p.elapsed_pct, p.point_label
+        append_active_pace(
+            base,
+            w.utilization_pct,
+            w.resets_at,
+            Some(w.window_duration),
+            now,
+            tol,
         )
     } else {
-        format!("Resets in {}", reset_text)
+        base
     };
     sections.push(Section::Spacer);
     sections.push_metric_in_window(
@@ -3068,7 +3209,7 @@ fn push_window(
 }
 
 /// Render the given sections into `area`. Lays them out vertically; metric
-/// rows take 2 lines (label+gauge / footnote), text and spacer rows take 1.
+/// rows take 3 lines (label and value, gauge, footnote), text and spacer rows take 1.
 ///
 /// The trailing "Updated …" footer is detected (the last `Text` section)
 /// and pinned to the bottom of the area, with the slack absorbed *between*
@@ -3137,8 +3278,11 @@ fn render_section(f: &mut Frame, area: Rect, theme: &Theme, bubble: &BubbleTheme
                 format!("  {} {left}", bubble.symbols.selected),
                 bubble.title,
             ));
+            let title_width = left_line.width();
             f.render_widget(Paragraph::new(left_line), area);
-            if let Some(rt) = right {
+            if let Some(rt) = right
+                && title_width + crate::display::text_width(rt) + 3 <= usize::from(area.width)
+            {
                 let right_line =
                     Line::from(Span::styled(format!("{rt}  "), bubble.muted)).right_aligned();
                 f.render_widget(Paragraph::new(right_line), area);
@@ -3176,12 +3320,14 @@ fn render_section(f: &mut Frame, area: Rect, theme: &Theme, bubble: &BubbleTheme
             }
             let mut spans = Vec::new();
             if !label.is_empty() {
-                spans.push(Span::styled(
-                    format!("  {label}  "),
-                    bubble.text.add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(format!("  {label}  "), bubble.muted));
             }
-            spans.push(Span::styled(value.clone(), bubble.muted));
+            let value_style = if label.is_empty() {
+                bubble.muted
+            } else {
+                bubble.text.add_modifier(Modifier::BOLD)
+            };
+            spans.push(Span::styled(value.clone(), value_style));
             f.render_widget(Paragraph::new(Line::from(spans)), area);
         }
         Section::Block { label, body } => render_block(f, area, bubble, label, body),
@@ -3227,42 +3373,31 @@ fn render_metric(
         ])
         .split(area);
 
-    // Row 1: label
-    let label_line = Line::from(Span::styled(
-        format!("  {label}"),
-        bubble.text.add_modifier(Modifier::BOLD),
-    ));
-    f.render_widget(Paragraph::new(label_line), inner[0]);
+    let inset = Margin::new(2, 0);
+    let heading = inner[0].inner(inset);
+    let value_width =
+        crate::display::text_width(value_label).min(usize::from(heading.width)) as u16;
+    let [label_area, value_area] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(value_width)]).areas(heading);
+    let label_line = Line::styled(label, bubble.text.add_modifier(Modifier::BOLD));
+    let label_area = Rect {
+        width: label_area.width.saturating_sub(1),
+        ..label_area
+    };
+    f.render_widget(label_line, label_area);
+    let value = Line::styled(
+        value_label,
+        Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+    )
+    .right_aligned();
+    f.render_widget(value, value_area);
 
-    // Row 2: gauge spanning most of the width + value annotation on the right
-    let row = inner[1];
-    let value_w = crate::display::text_width(value_label) as u16 + 2;
-    let gauge_area = Rect {
-        x: row.x + 2,
-        y: row.y,
-        width: row.width.saturating_sub(value_w + 4),
-        height: 1,
-    };
-    let value_area = Rect {
-        x: gauge_area.x + gauge_area.width + 1,
-        y: row.y,
-        width: value_w,
-        height: 1,
-    };
     let progress_theme = progress_theme(*bubble, bar_color, bar_empty);
     let progress = Progress::from_percent(pct)
         .theme(progress_theme)
         .show_percentage(false);
-    f.render_widget(&progress, gauge_area);
-    let value = Paragraph::new(Line::from(Span::styled(
-        value_label.to_string(),
-        Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
-    )));
-    f.render_widget(value, value_area);
-
-    // Row 3: footnote (dim)
-    let foot = Line::from(Span::styled(format!("    {footnote}"), bubble.muted));
-    f.render_widget(Paragraph::new(foot), inner[2]);
+    f.render_widget(&progress, inner[1].inner(inset));
+    f.render_widget(Line::styled(footnote, bubble.muted), inner[2].inner(inset));
 }
 
 fn render_block(f: &mut Frame, area: Rect, bubble: &BubbleTheme, label: &str, body: &[String]) {
@@ -3306,6 +3441,151 @@ mod tests {
         assert!(rows.iter().any(|row| matches!(
             &row.section, Section::Text { label, value }
                 if label == "Month-to-date spend (UTC)" && value == "$12.05"
+        )));
+    }
+
+    #[test]
+    fn venice_report_shows_three_balances_and_access_without_inventing_quota() {
+        let reading = VendorSnapshot::Venice(crate::usage::VeniceSnapshot {
+            usd: 50.23,
+            diem: 100.023,
+            bundled_credits: 2.125,
+            access_permitted: false,
+        });
+        assert_eq!(headline_pct(&reading), None);
+        assert_eq!(
+            compact_cells(&reading).1[0],
+            ("$50.23".into(), PaceSeverity::Critical)
+        );
+        let rows = sections_with_metadata_for(&ready(reading), now(), 5);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.section, Section::Metric { .. }))
+        );
+        let text_rows: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match &row.section {
+                Section::Text { label, value } => Some((label.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text_rows,
+            [
+                ("USD balance", "$50.23"),
+                ("DIEM", "100.023"),
+                ("Bundled credits", "2.125"),
+                ("API access", "Blocked")
+            ]
+        );
+    }
+
+    #[test]
+    fn bf16_report_shows_balance_tier_and_concurrency_without_inventing_quota() {
+        let reading = VendorSnapshot::Bf16(crate::usage::Bf16Snapshot {
+            available_usd: 42.5,
+            reserved_usd: Some(0.15),
+            tier_id: Some("L1".into()),
+            tier_name: Some("Starter".into()),
+            requests_per_minute: Some(1200),
+            concurrency: Some(crate::usage::Bf16Concurrency {
+                in_use: 3,
+                limit: 20,
+            }),
+        });
+        assert_eq!(headline_pct(&reading), None);
+        assert_eq!(
+            compact_cells(&reading),
+            (
+                "Starter (L1)".into(),
+                vec![
+                    ("$42.50".into(), PaceSeverity::Low),
+                    ("conc 3/20".into(), PaceSeverity::Low),
+                ],
+            )
+        );
+        let rows = sections_with_metadata_for(&ready(reading), now(), 5);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.section, Section::Metric { .. }))
+        );
+        let text_rows: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match &row.section {
+                Section::Text { label, value } => Some((label.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text_rows,
+            [
+                ("Available balance", "$42.50"),
+                ("Reserved balance", "$0.15"),
+                ("Tier", "Starter (L1)"),
+                ("Concurrency", "3/20"),
+                ("Rate limit", "1200 RPM"),
+            ]
+        );
+
+        let minimal = VendorSnapshot::Bf16(crate::usage::Bf16Snapshot {
+            available_usd: 4.5,
+            reserved_usd: None,
+            tier_id: None,
+            tier_name: None,
+            requests_per_minute: None,
+            concurrency: None,
+        });
+        assert_eq!(
+            compact_cells(&minimal),
+            (String::new(), vec![("$4.50".into(), PaceSeverity::Low)])
+        );
+    }
+
+    #[test]
+    fn openkodo_report_paces_fixed_windows_and_keeps_model_estimates_as_text() {
+        let window = |percent| {
+            Some(crate::usage::OpenKodoWindow {
+                percent,
+                resets_at: Some(now() + chrono::Duration::hours(1)),
+            })
+        };
+        let reading = VendorSnapshot::OpenKodo(crate::usage::OpenKodoSnapshot {
+            plan: Some("Pro".into()),
+            session: window(94.4),
+            weekly: window(48.3),
+            monthly: window(19.3),
+            models: vec![crate::usage::OpenKodoModel {
+                model: "example-model".into(),
+                used: 4,
+                limit: 19_323,
+            }],
+        });
+        assert_eq!(headline_pct(&reading), Some(94));
+        assert_eq!(compact_cells(&reading).0, "OpenKodo Pro");
+        let rows = sections_with_metadata_for(&ready(reading), now(), 5);
+        let metrics: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match &row.section {
+                Section::Metric { label, pct, .. } => {
+                    Some((label.as_str(), *pct, row.window, row.reset_at.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            metrics,
+            [
+                ("Session (5h)", 94, Some(chrono::Duration::hours(5)), true),
+                ("Weekly (7d)", 48, Some(chrono::Duration::days(7)), true),
+                ("Monthly", 19, None, true),
+            ]
+        );
+        assert!(rows.iter().any(|row| matches!(
+            &row.section,
+            Section::Text { label, value }
+                if label == "example-model" && value == "4 of ~19323 requests (5h)"
         )));
     }
 
@@ -3359,6 +3639,21 @@ mod tests {
         assert_eq!(headline_pct(&snapshot), None);
         let (_, cells) = compact_cells(&snapshot);
         assert_eq!(cells[0].0, "$42.50");
+    }
+
+    #[test]
+    fn fractional_monthly_limit_keeps_cents_in_anthropic_api_spend() {
+        let snapshot = VendorSnapshot::AnthropicApi(crate::usage::AnthropicApiSnapshot {
+            spent: 3.75,
+            limit: Some(7.50),
+            covered_through: None,
+        });
+        let sections = sections_for(&ready(snapshot), now(), 5);
+        let spend = sections.iter().find_map(|section| match section {
+            Section::Metric { value_label, .. } => Some(value_label.as_str()),
+            _ => None,
+        });
+        assert_eq!(spend, Some("$3.75 of $7.50"));
     }
 
     /// The spend row's label is its name to the notification dedupe key, the
@@ -4509,12 +4804,46 @@ mod tests {
     }
 
     #[test]
+    fn openai_spend_with_session() {
+        let response: crate::openai::types::UsageResponse = serde_json::from_str(
+            r#"{
+            "rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}},
+            "spend_control":{"individual_limit":{"used_percent":90,"reset_after_seconds":3600}}
+        }"#,
+        )
+        .unwrap();
+        let snap = response.into_snapshot(None).unwrap();
+        assert_eq!(snap.session.as_ref().unwrap().utilization_pct, 12);
+        let wrapped = VendorSnapshot::Openai(snap);
+        assert_eq!(headline_pct(&wrapped), Some(90));
+        let (_, cells) = compact_cells(&wrapped);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].0, "5h 12%");
+        assert_eq!(cells[1], ("spend 90%".into(), PaceSeverity::Critical));
+        let sections = sections_for(&ready(wrapped), now(), 5);
+        assert!(sections.iter().any(
+            |s| matches!(s, Section::Metric { label, pct: 90, footnote, .. }
+            if label == "Individual limit" && footnote.contains("10% remaining"))
+        ));
+
+        let spend_only: crate::openai::types::UsageResponse = serde_json::from_str(
+            r#"{"plan_type":"business","spend_control":{"individual_limit":{"used_percent":24,"reset_after_seconds":3600}}}"#,
+        )
+        .unwrap();
+        let spend_wrapped = VendorSnapshot::Openai(spend_only.into_snapshot(None).unwrap());
+        assert_eq!(headline_pct(&spend_wrapped), Some(24));
+        let (_, spend_cells) = compact_cells(&spend_wrapped);
+        assert_eq!(spend_cells, vec![("spend 24%".into(), PaceSeverity::Low)]);
+    }
+
+    #[test]
     fn openai_no_windows_renders_message() {
         let snap = OpenAiSnapshot {
             plan: "ChatGPT Plus".into(),
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -4583,6 +4912,7 @@ mod tests {
                 window_duration: chrono::Duration::days(7),
             }),
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: Some(OpenAiCredits {
@@ -4614,6 +4944,7 @@ mod tests {
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: Some(OpenAiCredits {
@@ -4651,6 +4982,7 @@ mod tests {
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: Some(OpenAiCredits {
@@ -4686,6 +5018,7 @@ mod tests {
                 window_duration: chrono::Duration::days(7),
             }),
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -4719,6 +5052,7 @@ mod tests {
             }),
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -4762,6 +5096,7 @@ mod tests {
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -4829,6 +5164,7 @@ mod tests {
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -4849,6 +5185,7 @@ mod tests {
             session: None,
             weekly: None,
             code_review: None,
+            individual_limit: None,
             additional_limits: Vec::new(),
             unavailable_models: Vec::new(),
             credits: None,
@@ -5176,16 +5513,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing metric {label}"))
         };
 
-        // The bar carries the percentage, so the footnote is the plain
-        // `Resets in …` every other window row shows — not the counters, which
-        // against Kimi's limit of 100 only restate the percentage.
         let (weekly_value, weekly_footnote) = find_footnote("Weekly quota");
         assert_eq!(weekly_value, "26%");
-        assert_eq!(weekly_footnote, "Resets in 4d 0h");
+        assert_eq!(
+            weekly_footnote,
+            "Resets in 4d 0h · 42% elapsed · 16pts under"
+        );
 
         let (window_value, window_footnote) = find_footnote("Rolling window (5h)");
         assert_eq!(window_value, "15%");
-        assert_eq!(window_footnote, "Resets in 2h 00m");
+        assert_eq!(
+            window_footnote,
+            "Resets in 2h 00m · 60% elapsed · 45pts under"
+        );
     }
 
     /// Every vendor holding both a short and a long window opens on the short
@@ -5335,6 +5675,20 @@ mod tests {
             .filter(|p| matches!(p.section, Section::Metric { .. }))
             .collect();
         assert_eq!(metrics.len(), 2);
+        let rolling = metrics
+            .iter()
+            .find(|p| {
+                matches!(
+                    &p.section,
+                    Section::Metric { label, .. } if label == "Rolling window (5h)"
+                )
+            })
+            .expect("a Rolling window (5h) metric");
+        assert!(matches!(
+            &rolling.section,
+            Section::Metric { value_label, footnote, .. }
+            if value_label == "15%" && footnote == "Resets in 2h 00m · 60% elapsed · 45pts under"
+        ));
         let monthly = metrics
             .iter()
             .find(|p| matches!(&p.section, Section::Metric { label, .. } if label == "Monthly"))
@@ -6750,6 +7104,127 @@ mod tests {
             if matches!(projection.section, Section::Metric { .. }) {
                 assert_eq!(projection.headline, MetricHeadline::Percent);
             }
+        }
+    }
+
+    fn metric_footnotes(snap: VendorSnapshot, at: DateTime<Utc>) -> Vec<String> {
+        sections_for(&ready(snap), at, 5)
+            .into_iter()
+            .filter_map(|section| match section {
+                Section::Metric { footnote, .. } => Some(footnote),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn push_window_omits_pace_details_without_an_active_future_reset() {
+        let at = now();
+        let legacy_ollama = crate::usage::OllamaSnapshot {
+            plan: "pro".into(),
+            session: Some(crate::usage::UsageWindow {
+                utilization_pct: 82,
+                resets_at: None,
+                window_duration: chrono::Duration::hours(5),
+            }),
+            weekly: Some(crate::usage::UsageWindow {
+                utilization_pct: 23,
+                resets_at: None,
+                window_duration: chrono::Duration::days(7),
+            }),
+            monthly: Some(crate::usage::UsageWindow {
+                utilization_pct: 40,
+                resets_at: None,
+                window_duration: chrono::Duration::days(30),
+            }),
+            session_models: Vec::new(),
+            weekly_models: Vec::new(),
+            monthly_models: Vec::new(),
+            activity_cost: None,
+            activity_period: None,
+            credits: None,
+        };
+        assert_eq!(
+            metric_footnotes(VendorSnapshot::Ollama(legacy_ollama), at),
+            ["Resets in —", "Resets in —", "Resets in —"]
+        );
+
+        let expired_zai = ZaiSnapshot {
+            plan: "GLM".into(),
+            session: Some(crate::usage::UsageWindow {
+                utilization_pct: 70,
+                resets_at: Some(at),
+                window_duration: chrono::Duration::hours(5),
+            }),
+            weekly: Some(crate::usage::UsageWindow {
+                utilization_pct: 30,
+                resets_at: Some(at - chrono::Duration::minutes(15)),
+                window_duration: chrono::Duration::days(7),
+            }),
+            mcp: Some(crate::usage::UsageWindow {
+                utilization_pct: 10,
+                resets_at: Some(at + chrono::Duration::hours(1)),
+                window_duration: chrono::Duration::zero(),
+            }),
+        };
+        assert_eq!(
+            metric_footnotes(VendorSnapshot::Zai(expired_zai), at),
+            ["Resets in now", "Resets in now", "Resets in 1h 00m"]
+        );
+    }
+
+    #[test]
+    fn cursor_pool_footnotes_skip_the_pace_when_the_billing_cycle_has_ended() {
+        let at = now();
+        for reset_at in [at, at - chrono::Duration::hours(1)] {
+            let snap = crate::usage::CursorSnapshot {
+                auto_pct: 70,
+                api_pct: 30,
+                reset_at: Some(reset_at),
+                cycle_start: Some(reset_at - chrono::Duration::days(31)),
+                ..cursor_snap()
+            };
+            assert_eq!(
+                metric_footnotes(VendorSnapshot::Cursor(snap), at),
+                ["Auto + Composer", "Named / API models · on-demand off"]
+            );
+        }
+    }
+
+    #[test]
+    fn supergrok_and_grokbot_skip_pace_details_once_the_reset_has_passed() {
+        let at = now();
+        for reset_at in [at, at - chrono::Duration::hours(1)] {
+            let grok = crate::usage::SuperGrokSnapshot {
+                plan: "SuperGrok".into(),
+                account: "scope".into(),
+                weekly_pct: 40,
+                period: crate::usage::SuperGrokPeriod::Weekly,
+                reset_at: Some(reset_at),
+                prepaid_balance: None,
+                on_demand_used_cents: None,
+                on_demand_cap_cents: None,
+                reset_credits: ResetCredits::default(),
+                products: Vec::new(),
+            };
+            let grok_sections =
+                sections_with_metadata_for(&ready(VendorSnapshot::SuperGrok(grok)), at, 5);
+            let Section::Metric { footnote, .. } = &only_metric(&grok_sections).section else {
+                unreachable!()
+            };
+            assert_eq!(footnote, "Resets in now");
+
+            let grokbot = crate::usage::GrokbotSnapshot {
+                reset_at: Some(reset_at),
+                window: Some(chrono::Duration::days(10)),
+                ..grokbot_snap()
+            };
+            let bot_sections =
+                sections_with_metadata_for(&ready(VendorSnapshot::Grokbot(grokbot)), at, 5);
+            let Section::Metric { footnote, .. } = &only_metric(&bot_sections).section else {
+                unreachable!()
+            };
+            assert_eq!(footnote, "Resets in now");
         }
     }
 }

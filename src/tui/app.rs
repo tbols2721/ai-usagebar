@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use reqwest::Client;
 
 use crate::cache::DEFAULT_TTL;
-use crate::config::{Config, CustomProviderConfig};
+use crate::config::{Config, CustomProviderConfig, RuntimeConfig, RuntimePreferences};
 use crate::error::{AppError, Result};
 use crate::outcome::fetch_api_keyed;
 use crate::theme::Theme;
@@ -405,13 +405,13 @@ impl App {
     pub fn new(tabs_meta: Vec<TabId>) -> Self {
         // Production: resolve the palette from the environment (Omarchy theme
         // if present, else One Dark).
-        Self::with_theme(tabs_meta, Theme::default().merged_with_omarchy())
+        Self::with_theme(tabs_meta, crate::tui::style::active_theme())
     }
 
     /// Like [`App::new`] but with an explicit theme. Lets tests build an `App`
     /// without reading the real Omarchy theme file
     /// (`~/.local/state/omarchy/current/theme/colors.toml`) — `new` resolves
-    /// that path and the `$HOME` env var via `merged_with_omarchy`, which is
+    /// that path and the `$HOME` env var via `active_theme`, which is
     /// not hermetic. Production code uses `new`/`new_with_primary`.
     pub fn with_theme(tabs_meta: Vec<TabId>, theme: Theme) -> Self {
         let n = tabs_meta.len();
@@ -516,19 +516,10 @@ impl App {
         let Some(index) = self.tabs_meta.iter().position(|current| current == tab) else {
             return false;
         };
-        let was_refreshing = self.refreshing_tabs.remove(tab);
-        // If revalidation fails after a successful snapshot, preserve the
-        // useful data but make the failure explicit. Initial failures still
-        // become the normal Error state because there is no data to preserve.
-        if was_refreshing
-            && let TabState::Ready(ready) = &mut self.tabs[index]
-            && let TabState::Error { message, .. } = state
-        {
-            ready.stale = true;
-            ready.last_error = Some((0, message));
-        } else {
-            self.tabs[index] = state;
-        }
+        self.refreshing_tabs.remove(tab);
+        // The provider decides whether cached usage can still be displayed.
+        // It returns a stale Ready state when fallback is allowed.
+        self.tabs[index] = state;
         true
     }
 
@@ -673,7 +664,34 @@ pub async fn refresh_one(
     tab: &TabId,
     freshness: Freshness,
 ) -> TabState {
-    match build_outcome(client, config, tab, freshness).await {
+    refresh_one_with_preferences(
+        client,
+        config,
+        tab,
+        freshness,
+        &RuntimePreferences::default(),
+    )
+    .await
+}
+
+/// Fetch and render one tab using the preferences in the loaded config file.
+pub async fn refresh_one_with_config(
+    client: &Client,
+    config: &RuntimeConfig,
+    tab: &TabId,
+    freshness: Freshness,
+) -> TabState {
+    refresh_one_with_preferences(client, config, tab, freshness, &config.preferences).await
+}
+
+async fn refresh_one_with_preferences(
+    client: &Client,
+    config: &Config,
+    tab: &TabId,
+    freshness: Freshness,
+    preferences: &RuntimePreferences,
+) -> TabState {
+    match build_outcome(client, config, tab, freshness, preferences).await {
         Ok(outcome) => {
             // Resolve the cache age (a duration from "now" at fetch time) into an
             // absolute instant ONCE. Without this, sections_for would recompute
@@ -746,12 +764,20 @@ fn api_key_and_cache(
 async fn fetch_custom_outcome(
     client: &Client,
     spec: &CustomProviderConfig,
+    scales: &crate::config::CustomRowScales,
     api_key: &str,
     cache: crate::cache::Cache,
 ) -> Result<VendorOutcome> {
     let cache = cache.redacting(api_key);
     let outcome = fetch_api_keyed(
-        crate::custom::fetch_snapshot(client, spec, api_key, &cache, spec.cache_ttl()),
+        crate::custom::fetch_snapshot_scaled(
+            client,
+            spec,
+            scales,
+            api_key,
+            &cache,
+            spec.cache_ttl(),
+        ),
         api_key,
     )
     .await?;
@@ -763,6 +789,7 @@ async fn build_outcome(
     config: &Config,
     tab: &TabId,
     freshness: Freshness,
+    preferences: &RuntimePreferences,
 ) -> Result<VendorOutcome> {
     let vendor = match &tab.source {
         TabSource::Builtin(vendor) => *vendor,
@@ -774,7 +801,8 @@ async fn build_outcome(
             })?;
             let api_key = spec.resolve_api_key()?;
             let cache = crate::cache::Cache::for_vendor_account("custom", id)?;
-            return fetch_custom_outcome(client, spec, &api_key, cache).await;
+            let scales = preferences.custom_scales.for_provider(id);
+            return fetch_custom_outcome(client, spec, scales, &api_key, cache).await;
         }
     };
     // The built-in vendors share one TTL; a wire-only read (the key check)
@@ -899,9 +927,16 @@ async fn build_outcome(
             let endpoints = crate::deepseek::fetch::Endpoints::default();
             let outcome = fetch_api_keyed(
                 async {
-                    crate::deepseek::fetch_snapshot(client, &api_key, &cache, &endpoints, ttl)
-                        .await
-                        .map(Into::into)
+                    crate::deepseek::fetch::fetch_configured_snapshot(
+                        client,
+                        &api_key,
+                        &cache,
+                        &endpoints,
+                        ttl,
+                        preferences.deepseek_currency,
+                    )
+                    .await
+                    .map(Into::into)
                 },
                 &api_key,
             )
@@ -1037,6 +1072,33 @@ async fn build_outcome(
             .await
             .map(Into::into)
         }
+        VendorId::Venice => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            fetch_api_keyed(
+                crate::venice::fetch_snapshot(client, &api_key, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
+        VendorId::Bf16 => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            fetch_api_keyed(
+                crate::bf16::fetch_snapshot(client, &api_key, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
+        VendorId::OpenKodo => {
+            let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
+            fetch_api_keyed(
+                crate::openkodo::fetch_snapshot(client, &api_key, &cache, ttl),
+                &api_key,
+            )
+            .await
+            .map(Into::into)
+        }
         VendorId::Fireworks => {
             let (api_key, cache) = api_key_and_cache(config, vendor, tab.account.as_deref())?;
             let account = config.fireworks.account_id.as_deref().unwrap_or_default();
@@ -1116,19 +1178,20 @@ async fn build_outcome(
         }
         VendorId::Antigravity => {
             // No API key: the local Antigravity server is the source, and the
-            // saved Google session stands in while nothing is running.
+            // saved Google session is only used directly if explicitly enabled.
             let cache = crate::cache::Cache::for_vendor("antigravity")?;
             let oauth = crate::antigravity::cloud::OauthClient::from_config(
                 config.antigravity.oauth_client_id.as_deref(),
                 config.antigravity.oauth_client_secret.as_deref(),
             );
-            let outcome = crate::antigravity::fetch_snapshot(
+            let outcome = crate::antigravity::fetch::fetch_snapshot_with_policy(
                 client,
                 &cache,
                 ttl,
                 oauth.as_ref(),
                 config.antigravity.agy_binary.as_deref(),
                 config.antigravity.ide_language_server,
+                config.antigravity.oauth_fallback,
             )
             .await?;
             Ok(outcome.into())
@@ -2146,29 +2209,42 @@ mod tests {
     }
 
     #[test]
-    fn failed_revalidation_preserves_snapshot_with_visible_warning() {
+    fn completed_refresh_error_replaces_the_snapshot_but_in_flight_keeps_it() {
         let tab = TabId::vendor(VendorId::Openrouter);
         let fetched_at = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
         let mut app = App::with_theme(vec![tab.clone()], Theme::default());
         app.tabs[0] = ready_at(fetched_at);
 
         assert!(app.begin_refresh(&tab));
-        assert!(app.apply_refresh(app.tab_generation, &tab, TabState::error("refresh failed"),));
+        assert!(matches!(&app.tabs[0], TabState::Ready(ready)
+            if ready.fetched_at == Some(fetched_at)));
+
+        let failed = TabState::error_with_plan("refresh failed", Some("Pro".into()));
+        assert!(app.apply_refresh(app.tab_generation, &tab, failed));
         assert!(!app.is_refreshing(&tab));
-        match &app.tabs[0] {
-            TabState::Ready(ready) => {
-                assert_eq!(ready.fetched_at, Some(fetched_at));
-                assert!(ready.stale);
-                assert_eq!(ready.last_error, Some((0, "refresh failed".into())));
-            }
-            other => panic!("last successful snapshot was lost: {other:?}"),
-        }
-        let sections = crate::tui::panels::sections_for(&app.tabs[0], Utc::now(), 5);
-        assert!(sections.iter().any(|section| matches!(
-            section,
-            crate::tui::panels::Section::Text { label, value }
-                if label == "Warning" && value == "refresh failed"
-        )));
+        assert!(matches!(&app.tabs[0], TabState::Error { message, plan }
+            if message == "refresh failed" && plan.as_deref() == Some("Pro")));
+    }
+
+    #[test]
+    fn backend_approved_stale_snapshot_still_replaces_in_flight_state() {
+        let tab = TabId::vendor(VendorId::Openrouter);
+        let earlier = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
+        let cached = Utc.with_ymd_and_hms(2026, 5, 23, 12, 1, 0).unwrap();
+        let mut app = App::with_theme(vec![tab.clone()], Theme::default());
+        app.tabs[0] = ready_at(earlier);
+        assert!(app.begin_refresh(&tab));
+
+        let TabState::Ready(mut ready) = ready_at(cached) else {
+            unreachable!();
+        };
+        ready.stale = true;
+        ready.last_error = Some((401, crate::error::AUTH_FAILURE_MESSAGE.into()));
+        assert!(app.apply_refresh(app.tab_generation, &tab, TabState::Ready(ready)));
+        assert!(!app.is_refreshing(&tab));
+        assert!(matches!(&app.tabs[0], TabState::Ready(ready)
+            if ready.stale && ready.fetched_at == Some(cached)
+                && ready.last_error.as_ref().map(|(status, _)| *status) == Some(401)));
     }
 
     #[test]
@@ -2417,7 +2493,7 @@ mod tests {
         let c = Cache::at(td.path().join("custom").join("mytool"));
         let error_path = c.last_error_path();
         let spec = custom_fetch_spec(format!("{}/v1/usage", server.url()));
-        let err = fetch_custom_outcome(&client, &spec, key, c)
+        let err = fetch_custom_outcome(&client, &spec, &Default::default(), key, c)
             .await
             .unwrap_err();
         let rendered = err.user_message();
@@ -2427,8 +2503,10 @@ mod tests {
         assert!(!persisted.contains(key), "{persisted}");
         assert!(persisted.contains("[key]"), "{persisted}");
 
-        let mut ok_server = mockito::Server::new_async().await;
-        ok_server
+        // The same endpoint answers once, then starts failing: the cached
+        // projection belongs to these settings, so it is the stale fallback.
+        let mut flaky_server = mockito::Server::new_async().await;
+        let ok = flaky_server
             .mock("GET", "/v1/usage")
             .with_status(200)
             .with_body(r#"{"plan":"Pro","requests":{"used":1,"limit":10}}"#)
@@ -2436,29 +2514,25 @@ mod tests {
             .await;
         let td2 = tempfile::TempDir::new().unwrap();
         let dir = td2.path().join("custom").join("mytool");
-        let ok_spec = CustomProviderConfig {
+        let fail_spec = CustomProviderConfig {
             cache_ttl_secs: 0,
-            ..custom_fetch_spec(format!("{}/v1/usage", ok_server.url()))
+            ..custom_fetch_spec(format!("{}/v1/usage", flaky_server.url()))
         };
         let c = Cache::at(dir.clone());
-        let warm = fetch_custom_outcome(&client, &ok_spec, key, c)
+        let warm = fetch_custom_outcome(&client, &fail_spec, &Default::default(), key, c)
             .await
             .unwrap();
         assert!(!warm.stale);
 
-        let mut fail_server = mockito::Server::new_async().await;
-        fail_server
+        ok.remove_async().await;
+        flaky_server
             .mock("GET", "/v1/usage")
             .with_status(500)
             .with_body(format!("bad prefix {prefix}"))
             .create_async()
             .await;
-        let fail_spec = CustomProviderConfig {
-            cache_ttl_secs: 0,
-            ..custom_fetch_spec(format!("{}/v1/usage", fail_server.url()))
-        };
         let c = Cache::at(dir.clone());
-        let stale = fetch_custom_outcome(&client, &fail_spec, key, c)
+        let stale = fetch_custom_outcome(&client, &fail_spec, &Default::default(), key, c)
             .await
             .unwrap();
         let (_, warm_msg) = stale.last_error.expect("500 must record last_error");
@@ -2469,7 +2543,7 @@ mod tests {
         let td3 = tempfile::TempDir::new().unwrap();
         let c = Cache::at(td3.path().join("custom").join("mytool"));
         let cold_error_path = c.last_error_path();
-        let cold_err = fetch_custom_outcome(&client, &fail_spec, key, c)
+        let cold_err = fetch_custom_outcome(&client, &fail_spec, &Default::default(), key, c)
             .await
             .unwrap_err();
         let cold_rendered = cold_err.user_message();
@@ -2496,7 +2570,7 @@ mod tests {
         let c = Cache::at(td.path().join("custom").join("mytool"));
         let payload_path = c.payload_path();
         let spec = custom_fetch_spec(format!("{}/v1/usage", server.url()));
-        fetch_custom_outcome(&Client::new(), &spec, key, c)
+        fetch_custom_outcome(&Client::new(), &spec, &Default::default(), key, c)
             .await
             .unwrap();
         let persisted = std::fs::read_to_string(&payload_path).unwrap();

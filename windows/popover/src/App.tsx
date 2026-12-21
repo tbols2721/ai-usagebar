@@ -8,6 +8,7 @@ import { UpdateDialog } from "@/components/UpdateDialog";
 import type { Layout, Screen } from "@/lib/types";
 import { LanguageProvider } from "@/lib/i18n";
 import { cardImagePng, createCopyRegistry, findCardElement, type CopyRegistry } from "@/lib/cardImage";
+import { usePopoverShortcut } from "@/lib/popoverShortcut";
 import { PopoverActionsProvider, providerFocusTarget, type PopoverActions } from "@/lib/popoverActions";
 import { m } from "@/paraglide/messages.js";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,7 @@ import {
   emptyLayout,
   hintPending,
   emptyPayload,
+  escapeAction,
   loadLayout,
   memoryStorage,
   menuAction,
@@ -36,6 +38,7 @@ import {
   providerGroups,
   providerIconId,
   resolvedTheme,
+  themeCommand,
   rowKey,
   saveLayout,
   seedStars,
@@ -222,7 +225,7 @@ export default function App() {
     // including a System theme flipping with the OS, which moves no height to report.
     const apply = () => {
       applyTheme(layout.theme);
-      sendCommand("resize", { theme: resolvedTheme(layout.theme), style: layout.popoverStyle });
+      sendCommand("resize", { ...themeCommand(layout.theme), style: layout.popoverStyle });
     };
     apply();
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -366,7 +369,7 @@ export default function App() {
       const height = measured > 0 ? Math.max(measured, 360) : measured;
       if (height <= 0 || height === last) return;
       last = height;
-      sendCommand("resize", { height, theme: resolvedTheme(layout.theme), style: layout.popoverStyle });
+      sendCommand("resize", { height, ...themeCommand(layout.theme), style: layout.popoverStyle });
     };
     const schedule = () => {
       if (frame === 0) frame = window.setTimeout(report, 0);
@@ -394,9 +397,11 @@ export default function App() {
       'button, input, select, textarea, [role="button"], [role="option"], [role="listbox"], [role="menu"], [role="menuitem"]',
     );
     if (event.key === "Escape") {
-      if (onControl && screen !== "dashboard" && target?.closest('[role="listbox"], [role="menu"]')) return;
-      if (screen !== "dashboard") goBack();
-      else sendCommand("close");
+      const inMenu = onControl && !!target?.closest('[role="listbox"], [role="menu"]');
+      const inDrag = !!shellRef.current?.querySelector("[data-tray-drag-active]");
+      const escape = escapeAction(event, { screen, inMenu, inDrag });
+      if (escape === "back") goBack();
+      if (escape === "close") sendCommand("close");
       return;
     }
     if (event.key === "Enter" && !onControl) {
@@ -408,6 +413,12 @@ export default function App() {
   useEffect(() => {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
+  });
+
+  usePopoverShortcut(payload.os, !locked, (target) => {
+    if (target !== "settings") return false;
+    if (screen !== "settings") go("settings");
+    return true;
   });
 
   function toggleShowAs() {
@@ -632,6 +643,7 @@ export default function App() {
                 layout={layout}
                 nowMs={nowMs}
                 payload={payload}
+                shortcutsEnabled={!locked}
                 onCustomizeProvider={(id) => openProvider(id, "dashboard")}
                 onCopyImage={copyCardAsImage}
                 onDismissHint={() => commit({ ...layout, hintDismissed: true })}

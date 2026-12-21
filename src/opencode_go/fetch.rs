@@ -43,10 +43,10 @@ pub async fn fetch_snapshot(
     let _lock = acquire_lock_async(&cache.lock_path(), LOCK_TIMEOUT).await?;
     let target = target_key(endpoints, api_key);
 
-    if let Some(bytes) = cache.fresh_payload(ttl)?
-        && let Ok(snapshot) = parse_cache(&bytes, &target)
+    if let Some(outcome) =
+        crate::outcome::fresh_cached(cache, ttl, |bytes| parse_cache(bytes, &target))?
     {
-        return Ok(crate::outcome::Outcome::cached(snapshot, cache, false));
+        return Ok(outcome);
     }
 
     match fetch_live(client, &endpoints.usage, api_key).await {
@@ -101,13 +101,13 @@ async fn fetch_live(client: &reqwest::Client, url: &str, api_key: &str) -> Resul
     .map_err(|_| AppError::Transport("OpenCode Go request timed out".to_string()))??;
 
     let status = response.status();
-    let body = read_body_capped(response, MAX_BODY_BYTES).await?;
     if !status.is_success() {
         return Err(AppError::Http {
             status: status.as_u16(),
             body: status_message(status.as_u16()).to_string(),
         });
     }
+    let body = read_body_capped(response, MAX_BODY_BYTES).await?;
 
     let snapshot = parse_payload(&body)?;
     Ok(snapshot)
@@ -425,5 +425,56 @@ mod tests {
         .await
         .expect_err("a cache for another endpoint/account must not be served");
         assert!(matches!(error, AppError::Http { status: 503, .. }));
+    }
+
+    #[tokio::test]
+    async fn changing_api_keys_waits_out_an_active_backoff() {
+        let mut server = mockito::Server::new_async().await;
+        let first = server
+            .mock("GET", "/usage")
+            .match_header("authorization", "Bearer first-key")
+            .with_status(200)
+            .with_body(GOOD_BODY)
+            .expect(1)
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", "/usage")
+            .match_header("authorization", "Bearer second-key")
+            .expect(0)
+            .create_async()
+            .await;
+        let (_dir, cache) = cache_fixture();
+        let endpoints = Endpoints {
+            usage: format!("{}/usage", server.url()),
+        };
+        fetch_snapshot(
+            &reqwest::Client::new(),
+            "first-key",
+            &cache,
+            &endpoints,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let payload = cache.maybe_payload().unwrap().unwrap();
+        cache.write_last_error(429, "rate limited");
+        let deadline = std::fs::read(cache.retry_after_path()).unwrap();
+
+        // The first account's cache is refused, but the backoff still holds.
+        let err = fetch_snapshot(
+            &reqwest::Client::new(),
+            "second-key",
+            &cache,
+            &endpoints,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Http { status: 429, .. }), "{err:?}");
+        first.assert_async().await;
+        second.assert_async().await;
+        assert_eq!(cache.maybe_payload().unwrap().unwrap(), payload);
+        assert_eq!(std::fs::read(cache.retry_after_path()).unwrap(), deadline);
     }
 }
