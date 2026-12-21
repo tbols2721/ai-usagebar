@@ -1,0 +1,64 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Mondays at 13:17 UTC
+    - cron: '17 13 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'tbols2721/ai-usagebar' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Never check out or run upstream code in the job with write permissions.
+      - name: Refresh the upstream branch and open one review PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          branch=sync/akitaonrails-main
+          upstream=$(git ls-remote --exit-code https://github.com/akitaonrails/ai-usagebar.git refs/heads/main | cut -f1)
+          [[ "$upstream" =~ ^[0-9a-f]{40}$ ]]
+
+          # Forks share Git objects. Keep the review branch on the exact upstream
+          # commit, even when merging it into main will require conflict resolution.
+          current=$(gh api "$api/git/matching-refs/heads/$branch" \
+            --jq ".[] | select(.ref == \"refs/heads/$branch\") | .object.sha")
+          if [[ -z "$current" ]]; then
+            gh api --method POST "$api/git/refs" -f ref="refs/heads/$branch" -f sha="$upstream" --silent
+          elif [[ "$current" != "$upstream" ]]; then
+            # Refuse to discard work if someone edited the review branch.
+            gh api --method PATCH "$api/git/refs/heads/$branch" -f sha="$upstream" -F force=false --silent
+          fi
+
+          count=$(gh api "$api/compare/main...$upstream?per_page=1" --jq .ahead_by)
+          [[ "$count" =~ ^[0-9]+$ ]]
+          if [[ "$count" == 0 ]]; then
+            echo "main already contains $upstream."
+            exit 0
+          fi
+
+          existing=$(gh api --method GET "$api/pulls" -f state=open -f base=main \
+            -f head="$GITHUB_REPOSITORY_OWNER:$branch" --jq '.[0].html_url // empty')
+          if [[ -n "$existing" ]]; then
+            echo "Updated $existing with $count upstream commits."
+            exit 0
+          fi
+
+          gh api --method POST "$api/pulls" -f base=main -f head="$branch" \
+            -f title="Sync akitaonrails/ai-usagebar main" \
+            -f body="Review the upstream changes and check the combined Xfce panel, Tango colors and Cursor alerts. Use a merge commit to keep the upstream history. This branch tracks upstream weekly." \
+            --jq .html_url
