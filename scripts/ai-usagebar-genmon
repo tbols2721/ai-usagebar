@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Show Codex and connected OpenCode Go / OpenRouter accounts in Xfce Genmon."""
+import json
+import os
+import re
+import shlex
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+BIN = Path.home() / ".local/bin"
+VENDORS = {"openai": "Codex", "opencode-go": "OpenCode Go", "openrouter": "OpenRouter"}
+SEPARATOR = "  <span alpha='50%'>│</span>  "
+# The panel doesn't source .bashrc. Read only literal exports of these keys.
+KEYS_FROM_BASHRC = ["OPENROUTER_API_KEY", "OPENCODE_GO_API_KEY"]
+
+
+def bashrc_env():
+    env = dict(os.environ)
+    try:
+        lines = (Path.home() / ".bashrc").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return env
+    for name in KEYS_FROM_BASHRC:
+        if env.get(name):
+            continue
+        pattern = re.compile(rf"^\s*(?:export\s+)?{name}=(.*)$")
+        for line in lines:
+            match = pattern.match(line)
+            if match:
+                try:
+                    words = shlex.split(match[1], comments=True)
+                except ValueError:
+                    continue
+                if len(words) == 1 and "$" not in match[1]:
+                    env[name] = words[0]
+    return env
+
+
+ENV = bashrc_env()
+
+
+def query(*args):
+    try:
+        out = subprocess.run(
+            [str(BIN / "ai-usagebar"), *args, "--json"],
+            capture_output=True, text=True, timeout=30, env=ENV,
+        ).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def panel_vendors():
+    # Explicit --vendor works even for connected providers disabled in the TUI.
+    catalog = query("vendors").get("vendors")
+    if not catalog:
+        return ["openai", "openrouter"]
+    connected = {v["id"] for v in catalog if v["configured"]}
+    return [v for v in VENDORS if v == "openai" or v in connected]
+
+
+def codex_windows(match):
+    # The CLI leaves absent quota windows empty. Keep a reported 0%.
+    session, weekly = match.groups()
+    windows = []
+    if session:
+        windows.append(f"{session}% (5h)")
+    if weekly:
+        windows.append(f"{weekly}% weekly")
+    return " · ".join(windows) or "—"
+
+
+def widget(vendor):
+    args = ["--vendor", vendor]
+    if vendor == "openai":
+        args += ["--format", "{oai_session_pct}|{oai_weekly_pct}"]
+    report = query(*args)
+    text = report.get("text") or "⚠"
+    if vendor == "openai":
+        text = re.sub(r"(\d*)\|(\d*)", codex_windows, text, count=1)
+    tooltip = report.get("tooltip") or f"ai-usagebar --vendor {vendor} failed"
+    return f"{VENDORS[vendor]} {text}", tooltip
+
+
+# Map the default One Dark colors to Tango on black.
+BACKGROUND = "#000000"
+PALETTE = {
+    "#98c379": "#8ae234",  # green: low usage
+    "#e5c07b": "#fce94f",  # yellow: mid usage
+    "#d19a66": "#c4a000",  # orange: high usage, pace marker
+    "#e06c75": "#ef2929",  # red: critical
+    "#61afef": "#729fcf",  # blue: borders and titles
+    "#5c6370": "#555753",  # dim: rules and secondary text
+    "#abb2bf": "#00ff00",  # foreground: labels
+    "#3e4451": "#2e3436",  # empty part of the bars
+}
+ICON = Path.home() / ".local/share/ai-usagebar/genmon-icon.png"
+# The click runs in the panel's environment, which lacks the keys exported in
+# ~/.bashrc; an interactive bash reads it, so the TUI sees them too.
+TUI = ('xfce4-terminal --title=ai-usagebar --geometry=130x45 '
+       '-x bash -ic \'exec "$HOME/.local/bin/ai-usagebar-tui"\'')
+
+
+def recolor(markup):
+    return re.sub("#[0-9a-fA-F]{6}",
+                  lambda m: PALETTE.get(m[0].lower(), m[0]), markup)
+
+
+with ThreadPoolExecutor(max_workers=len(VENDORS)) as pool:
+    segments, tooltips = zip(*pool.map(widget, panel_vendors()))
+text = SEPARATOR.join(segments)
+# One blank line between vendors, so the boxes do not touch.
+tooltip = "\n\n".join(tooltips)
+if ICON.is_file():
+    print(f"<img>{ICON}</img>")
+    print(f"<click>{TUI}</click>")
+print(f"<txt> {recolor(text)} </txt>")
+print(f"<txtclick>{TUI}</txtclick>")
+# The theme draws tooltips 80% opaque; a solid span behind the whole box
+# makes it read as solid black.
+print(f"<tool><span font_family='monospace' background='{BACKGROUND}' "
+      f"foreground='#00ff00'>{recolor(tooltip)}</span></tool>")
