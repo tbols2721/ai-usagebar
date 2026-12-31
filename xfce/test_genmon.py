@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 ADAPTER = HERE / "ai-usagebar-genmon"
@@ -39,6 +40,26 @@ class DocumentTests(unittest.TestCase):
         doc = genmon.genmon_document({"text": "a < b & c", "tooltip": "<detail>x</detail>"})
         self.assertIn("<txt> a &lt; b &amp; c </txt>", doc)
         self.assertIn("&lt;detail&gt;x&lt;/detail&gt;", doc)
+
+    def test_malformed_markup_falls_back_to_readable_text(self):
+        for text in ("<b>42%", "<b>42%</i>", "<span foreground='red&blue'>42%</span>"):
+            with self.subTest(text=text):
+                document = genmon.genmon_document({"text": text, "tooltip": text, "class": "mid"})
+                root = ElementTree.fromstring(f"<root>{document}</root>")
+                self.assertEqual("".join(root.find("txt").itertext()).strip(), "42%")
+                self.assertEqual("".join(root.find("tool").itertext()), "42%")
+
+    def test_invalid_numeric_entities_are_displayed_literally(self):
+        value = "42% &#0; &#xD800; &#x110000; &#x202e; &#169; &#x1f600;"
+        document = genmon.genmon_document({"text": value, "tooltip": value})
+        root = ElementTree.fromstring(f"<root>{document}</root>")
+        expected = "42% &#0; &#xD800; &#x110000; &#x202e; © 😀"
+        self.assertEqual("".join(root.find("txt").itertext()).strip(), expected)
+        self.assertEqual("".join(root.find("tool").itertext()), expected)
+
+    def test_valid_nested_markup_and_entities_survive_unchanged(self):
+        value = "<span foreground='#98c379'><b>42%</b> &amp; &#169; &#x1f600;</span>"
+        self.assertEqual(genmon.pango_markup(value), value)
 
     def test_font_is_an_attribute_value(self):
         doc = genmon.genmon_document({"text": "1%", "tooltip": "line"}, font='Name "Alt"')
@@ -129,6 +150,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(rendered.stderr, "")
         self.assertIn("<txt> 5% </txt>", rendered.stdout)
         self.assertIn("<b>Claude</b>", rendered.stdout)
+
+    def test_malformed_widget_output_does_not_hide_label_or_tooltip(self):
+        payload = {"text": "<span foreground='#98c379'><b>42%</span>",
+                   "tooltip": "Reset in 1h &#0;", "class": "mid"}
+        self.fixture(f"print({json.dumps(payload)!r})\n")
+        rendered = self.invoke()
+        self.assertEqual(rendered.stderr, "")
+        root = ElementTree.fromstring(f"<root>{rendered.stdout}</root>")
+        self.assertEqual("".join(root.find("txt").itertext()).strip(), "42%")
+        self.assertEqual("".join(root.find("tool").itertext()), "Reset in 1h &#0;")
 
     def test_ignores_stderr_when_widget_does_not_return_a_document(self):
         self.fixture("import sys\nprint('fixture diagnostic', file=sys.stderr)\nsys.exit(1)\n")

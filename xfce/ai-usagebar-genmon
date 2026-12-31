@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from xml.parsers import expat
 
 TIMEOUT_SECS = 45
 MAX_WIDGET_BYTES = 256 * 1024
@@ -47,17 +48,45 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069"
                      r"\ud800-\udfff\ufffe\uffff]")
 
 
+def safe_entity(entity):
+    # A numeric reference can encode characters removed by CONTROL, or even a
+    # surrogate / out-of-range code point that Pango cannot parse. Show such
+    # references literally instead of handing them to the markup parser.
+    if entity.startswith("&#"):
+        digits = entity[2:-1]
+        try:
+            char = chr(int(digits[1:], 16) if digits.startswith("x") else int(digits))
+        except ValueError:
+            return html.escape(entity, quote=False)
+        if CONTROL.search(char):
+            return html.escape(entity, quote=False)
+    return entity
+
+
 def pango_markup(value, *, plain=False):
     pieces = []
     end = 0
     value = CONTROL.sub("", value)
     for match in PANGO_MARKUP.finditer(value):
         pieces.append(html.escape(value[end:match.start()], quote=False))
-        if not (plain and match["tag"]):
-            pieces.append(match[0])
+        if match["tag"]:
+            if not plain:
+                pieces.append(match[0])
+        else:
+            pieces.append(safe_entity(match[0]))
         end = match.end()
     pieces.append(html.escape(value[end:], quote=False))
-    return "".join(pieces)
+    result = "".join(pieces)
+    if not plain:
+        # The token allowlist alone doesn't check nesting or XML attributes.
+        # A bad custom format can otherwise make Pango reject the whole label.
+        # Validate the fragment without building a tree. This is a syntax check,
+        # not a full Pango attribute/value validator.
+        try:
+            expat.ParserCreate().Parse(f"<root>{result}</root>", True)
+        except expat.ExpatError:
+            return pango_markup(value, plain=True)
+    return result
 
 
 def genmon_document(output, click=None, font="monospace", byte_limit=MIN_PIPE_BYTES,

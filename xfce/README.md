@@ -30,6 +30,9 @@ Use separate Generic Monitors to choose other providers or named accounts.
 Generic Monitor controls the refresh rate and doesn't wire Waybar's
 scroll-to-cycle bindings. Long tooltips may lose styling or be replaced by a
 short notice to avoid blocking the panel.
+Malformed XML-style formatting in a label or tooltip loses styling instead
+of producing a broken markup fragment. Invalid numeric character references
+in display text are shown literally. Valid Pango formatting is preserved.
 
 To uninstall, remove the Generic Monitor item through the panel and delete
 `~/.local/bin/ai-usagebar-genmon`. The installer doesn't edit XFCE settings

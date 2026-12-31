@@ -8,6 +8,10 @@
 
 ### Fixed
 
+- Xfce Generic Monitor now falls back to readable text for malformed markup
+  and displays invalid numeric character references literally, avoiding
+  rejected label or tooltip markup while preserving valid formatting.
+
 - Cursor outage alerts now recognize the renamed `Grok Build: Terminal UI`
   and `Grok Build: cursor.com` components on the provider's status page.
 
